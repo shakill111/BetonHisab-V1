@@ -36,6 +36,7 @@ import { PasswordStrengthMeter } from '../components/PasswordStrengthMeter';
 import { SmartDateInput } from '../components/SmartDateInput';
 import { useApp } from '../context/AppContext';
 import { useOverlayHistory } from '../context/OverlayHistoryContext';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import {
   BLOOD_GROUPS,
   RMG_DESIGNATIONS,
@@ -203,6 +204,8 @@ export const ProfilePage: React.FC = () => {
   );
   const [targetBonus, setTargetBonus] = useState(String(profile.target_bonus));
   const [attendanceBonus, setAttendanceBonus] = useState(String(profile.attendance_bonus));
+  const [savingPersonal, setSavingPersonal] = useState(false);
+  const [savingJob, setSavingJob] = useState(false);
 
   const selectedCompany = useMemo(
     () =>
@@ -331,20 +334,30 @@ export const ProfilePage: React.FC = () => {
   const handleAddCustomFactory = async (factoryName: string) => {
     const clean = factoryName.trim();
     if (!clean) return;
-    const created = await addCustomCompany({ name: clean, branch: '' });
-    setCompanyId(created.id);
-    setBranch(created.branches[0] ?? '');
-    toast.success(t('profile.customAddedToast', { name: created.name }));
+    try {
+      const created = await addCustomCompany({ name: clean, branch: '' });
+      setCompanyId(created.id);
+      setBranch(created.branches[0] ?? '');
+      toast.success(t('profile.customAddedToast', { name: created.name }));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    }
   };
 
   const handleAddCustomBranch = async (branchName: string) => {
     const clean = branchName.trim();
     if (!clean) return;
-    if (companyId) {
-      await addCompanyBranch(companyId, clean);
+    try {
+      if (companyId) {
+        await addCompanyBranch(companyId, clean);
+      }
+      setBranch(clean);
+      toast.success(t('profile.customAddedToast', { name: clean }));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     }
-    setBranch(clean);
-    toast.success(t('profile.customAddedToast', { name: clean }));
   };
 
   const handleAddCustomGrade = (gradeLabel: string) => {
@@ -380,7 +393,7 @@ export const ProfilePage: React.FC = () => {
 
   const handleSavePersonalDetails = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName.trim()) return;
+    if (savingPersonal || !fullName.trim()) return;
 
     const trimmedWeight = weight.trim();
     const numericWeight = trimmedWeight === '' ? null : Number(trimmedWeight);
@@ -389,49 +402,67 @@ export const ProfilePage: React.FC = () => {
         ? Math.round(numericWeight * 10) / 10
         : null;
 
-    await updateProfile({
-      full_name: fullName.trim(),
-      gender,
-      blood_group: (bloodGroup as BloodGroup | '') || '',
-      height: height.trim(),
-      weight: parsedWeight,
-      address: address.trim(),
-      emergency_contact_name: emergencyName.trim(),
-      emergency_contact_phone: emergencyPhone.trim(),
-    });
+    setSavingPersonal(true);
+    try {
+      await updateProfile({
+        full_name: fullName.trim(),
+        gender,
+        blood_group: (bloodGroup as BloodGroup | '') || '',
+        height: height.trim(),
+        weight: parsedWeight,
+        address: address.trim(),
+        emergency_contact_name: emergencyName.trim(),
+        emergency_contact_phone: emergencyPhone.trim(),
+      });
 
-    toast.success(t('profile.savedToast'));
-    setPersonalEditOpen(false);
+      toast.success(t('profile.savedToast'));
+      setPersonalEditOpen(false);
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    } finally {
+      setSavingPersonal(false);
+    }
   };
 
   const handleSaveJobDetails = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingJob) return;
 
     const parsedOt = customOtRate.trim() === '' ? null : Math.max(0, Number(customOtRate) || 0);
     const finalDesignation = designationChoice.trim() || getDefaultDesignationIdForGrade(gradeId);
     const cleanBranch = branch.trim();
-    if (companyId && cleanBranch) {
-      await addCompanyBranch(companyId, cleanBranch);
+
+    setSavingJob(true);
+    try {
+      if (companyId && cleanBranch) {
+        await addCompanyBranch(companyId, cleanBranch);
+      }
+
+      await updateProfile({
+        worker_id: workerId.trim() || profile.worker_id,
+        join_date: joinDate || profile.join_date,
+        company_id: companyId || null,
+        branch: cleanBranch,
+        wage_schedule_id: wageScheduleId,
+        grade_id: gradeId || null,
+        designation: finalDesignation,
+        base_salary: Math.max(0, Number(baseSalary) || profile.base_salary),
+        custom_ot_rate: parsedOt,
+        snack_bill_rate: Math.max(0, Number(snackBillRate) || 0),
+        night_bill_rate: Math.max(0, Number(nightBillRate) || 0),
+        target_bonus: Math.max(0, Number(targetBonus) || 0),
+        attendance_bonus: Math.max(0, Number(attendanceBonus) || 0),
+      });
+
+      toast.success(t('profile.savedToast'));
+      setJobEditOpen(false);
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    } finally {
+      setSavingJob(false);
     }
-
-    await updateProfile({
-      worker_id: workerId.trim() || profile.worker_id,
-      join_date: joinDate || profile.join_date,
-      company_id: companyId || null,
-      branch: cleanBranch,
-      wage_schedule_id: wageScheduleId,
-      grade_id: gradeId || null,
-      designation: finalDesignation,
-      base_salary: Math.max(0, Number(baseSalary) || profile.base_salary),
-      custom_ot_rate: parsedOt,
-      snack_bill_rate: Math.max(0, Number(snackBillRate) || 0),
-      night_bill_rate: Math.max(0, Number(nightBillRate) || 0),
-      target_bonus: Math.max(0, Number(targetBonus) || 0),
-      attendance_bonus: Math.max(0, Number(attendanceBonus) || 0),
-    });
-
-    toast.success(t('profile.savedToast'));
-    setJobEditOpen(false);
   };
 
   // Scroll to & briefly highlight Account & Security when navigated from Sidebar
@@ -861,7 +892,12 @@ export const ProfilePage: React.FC = () => {
             language={language}
             isDemo={isDemoAccount}
             onUpdatePhoto={async (photoUrl) => {
-              await updateProfile({ photo_url: photoUrl });
+              try {
+                await updateProfile({ photo_url: photoUrl });
+              } catch (err) {
+                const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+                toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+              }
             }}
           />
 
@@ -1534,7 +1570,8 @@ export const ProfilePage: React.FC = () => {
 
           <button
             type="submit"
-            className="w-full min-h-[48px] rounded-2xl liquid-neon-btn px-4 py-3 text-sm font-extrabold"
+            disabled={savingPersonal}
+            className="w-full min-h-[48px] rounded-2xl liquid-neon-btn px-4 py-3 text-sm font-extrabold disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {t('profile.saveProfile')}
           </button>
@@ -1925,7 +1962,8 @@ export const ProfilePage: React.FC = () => {
 
           <button
             type="submit"
-            className="w-full min-h-[48px] rounded-2xl liquid-neon-btn px-4 py-3 text-sm font-extrabold"
+            disabled={savingJob}
+            className="w-full min-h-[48px] rounded-2xl liquid-neon-btn px-4 py-3 text-sm font-extrabold disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {t('profile.saveProfile')}
           </button>

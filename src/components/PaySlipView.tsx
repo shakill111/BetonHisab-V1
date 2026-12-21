@@ -10,6 +10,7 @@ import {
   formatMonthYearLocalized,
   formatNumberLocalized,
 } from '../utils/dateHelpers';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 
 export interface PaySlipDisplayData {
   monthYear: string;
@@ -181,6 +182,9 @@ export const PaySlipView: React.FC<PaySlipViewProps> = ({
     try {
       await onGenerateAndLock();
       toast.success(t('salary.savedSuccess'));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setSavingSlip(false);
     }

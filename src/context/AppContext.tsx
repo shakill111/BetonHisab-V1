@@ -98,6 +98,15 @@ import {
   doesLocalAccountHavePassword,
 } from '../utils/accountSecurityHelpers';
 import { isValidEmailAddress } from '../utils/passwordStrength';
+import {
+  MutationError,
+  assertSupabaseSuccess,
+  canSavePaySlipForMonth,
+  classifySupabaseError,
+  createInFlightMutationGuard,
+  executeOptimisticWithRollback,
+  isSchemaColumnFallbackError,
+} from '../utils/supabaseMutationHelpers';
 
 const STORAGE_KEY = APP_STATE_STORAGE_KEY;
 type PersistedState = PersistedAppState;
@@ -607,9 +616,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const profileMutationSeqRef = useRef<number>(0);
   const pendingProfileSyncUidRef = useRef<string | null>(null);
 
+  const mutationGuardRef = useRef(createInFlightMutationGuard());
+
   const notifyNetworkFailure = useCallback(() => {
     toast.error(i18nConfig.t('common.networkError'), { id: 'network-error-toast' });
   }, []);
+
+  const notifyMutationError = useCallback(
+    (error: unknown, fallbackI18nKey = 'common.saveFailed') => {
+      const classified = classifySupabaseError(error, 'Operation failed', fallbackI18nKey);
+      toast.error(i18nConfig.t(classified.i18nKey), {
+        id: `mutation-error-${classified.kind}`,
+      });
+      return classified;
+    },
+    []
+  );
 
   const language: LanguagePref = state.user?.language_pref ?? (i18n.language === 'en' ? 'en' : 'bn');
 
@@ -1354,33 +1376,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setLanguage = useCallback(
     (lang: LanguagePref) => {
+      const cur = stateRef.current;
+      const prevLang: LanguagePref = cur.user?.language_pref ?? (i18n.language === 'en' ? 'en' : 'bn');
+      const uid = cur.user?.id;
+      if (prevLang === lang && document.documentElement.lang === lang) return;
+
+      if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
+        void executeOptimisticWithRollback({
+          getEpoch: () => authEpochRef.current,
+          applyOptimistic: () => {
+            i18n.changeLanguage(lang);
+            document.documentElement.lang = lang;
+            setState((prev) => ({
+              ...prev,
+              user: prev.user ? { ...prev.user, language_pref: lang } : prev.user,
+            }));
+          },
+          rollback: () => {
+            i18n.changeLanguage(prevLang);
+            document.documentElement.lang = prevLang;
+            setState((prev) => ({
+              ...prev,
+              user: prev.user ? { ...prev.user, language_pref: prevLang } : prev.user,
+            }));
+          },
+          remoteWrite: async () => {
+            const res = await supabase!
+              .from('users')
+              .update({ language_pref: lang })
+              .eq('id', uid!);
+            return res;
+          },
+          onError: (err) => {
+            notifyMutationError(err, 'common.saveFailed');
+          },
+          fallbackMessage: 'Failed to update language preference',
+          fallbackI18nKey: 'common.saveFailed',
+        });
+        return;
+      }
+
       i18n.changeLanguage(lang);
       document.documentElement.lang = lang;
-      const uid = state.user?.id;
-      if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
-        supabase
-          .from('users')
-          .update({ language_pref: lang })
-          .eq('id', uid!)
-          .then(({ error }) => {
-            if (error) {
-              console.warn('language_pref update failed:', error.message);
-            }
-          });
-      }
       setState((prev) => ({
         ...prev,
         user: prev.user ? { ...prev.user, language_pref: lang } : prev.user,
       }));
     },
-    [i18n, state.user?.id]
+    [i18n, notifyMutationError]
   );
 
   const addCustomCompany = useCallback(
     async (params: { name: string; branch: string; minWageGrade?: string }): Promise<Company> => {
       const cleanName = params.name.trim();
       const cleanBranch = params.branch.trim();
-      const existingMatch = stateRef.current.companies.find(
+      const curState = stateRef.current;
+      const userId = curState.user?.id ?? curState.profile.id;
+      const opEpoch = authEpochRef.current;
+
+      const existingMatch = curState.companies.find(
         (c) => c.name.trim().toLowerCase() === cleanName.toLowerCase()
       );
       if (existingMatch) {
@@ -1392,6 +1446,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...existingMatch,
             branches: [...existingMatch.branches, cleanBranch],
           };
+          if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(existingMatch.id)) {
+            try {
+              const res = await supabase
+                .from('companies')
+                .update({ branches: updated.branches })
+                .eq('id', existingMatch.id);
+              assertSupabaseSuccess(res, 'Failed to update company branches', 'common.saveFailed');
+              if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return updated;
+            } catch (err) {
+              const classified = notifyMutationError(err, 'common.saveFailed');
+              throw err instanceof MutationError ? err : new MutationError(classified);
+            }
+          }
           setState((prev) => ({
             ...prev,
             companies: prev.companies.map((c) => (c.id === existingMatch.id ? updated : c)),
@@ -1408,27 +1475,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         min_wage_grade: params.minWageGrade ?? 'Grade 4',
       };
 
-      if (isSupabaseConfigured && supabase && isUuid(state.user?.id)) {
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
         try {
-          const { data } = await supabase
+          const res = await supabase
             .from('companies')
             .insert({
               name: newCompany.name,
               branches: newCompany.branches,
               min_wage_grade: newCompany.min_wage_grade,
+              created_by: userId,
             })
             .select('*')
             .single();
-          if (data) {
-            const inserted = data as Company;
+          const data = assertSupabaseSuccess(res, 'Failed to save custom company', 'common.saveFailed');
+          if (!data) {
+            throw new MutationError(
+              classifySupabaseError('No company record returned', 'Failed to save custom company', 'common.saveFailed')
+            );
+          }
+          const inserted = data as Company;
+          if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
             setState((prev) => ({
               ...prev,
               companies: [...prev.companies, inserted],
             }));
-            return inserted;
           }
-        } catch {
-          notifyNetworkFailure();
+          return inserted;
+        } catch (err) {
+          const classified = notifyMutationError(err, 'common.saveFailed');
+          throw err instanceof MutationError ? err : new MutationError(classified);
         }
       }
 
@@ -1438,113 +1513,184 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }));
       return newCompany;
     },
-    [notifyNetworkFailure, state.user?.id]
+    [notifyMutationError]
   );
 
   const addCompanyBranch = useCallback(
     async (companyId: string, branchName: string) => {
       const cleanBranch = branchName.trim();
       if (!companyId || !cleanBranch) return;
-      const target = stateRef.current.companies.find((c) => c.id === companyId);
+      const curState = stateRef.current;
+      const userId = curState.user?.id ?? curState.profile.id;
+      const target = curState.companies.find((c) => c.id === companyId);
       if (!target) return;
       if (target.branches.some((b) => b.trim().toLowerCase() === cleanBranch.toLowerCase())) {
         return;
       }
+      const prevBranches = [...target.branches];
       const nextBranches = [...target.branches, cleanBranch];
+
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(companyId)) {
+        const result = await executeOptimisticWithRollback({
+          getEpoch: () => authEpochRef.current,
+          applyOptimistic: () => {
+            setState((prev) => ({
+              ...prev,
+              companies: prev.companies.map((c) =>
+                c.id === companyId ? { ...c, branches: nextBranches } : c
+              ),
+            }));
+          },
+          rollback: () => {
+            setState((prev) => ({
+              ...prev,
+              companies: prev.companies.map((c) =>
+                c.id === companyId ? { ...c, branches: prevBranches } : c
+              ),
+            }));
+          },
+          remoteWrite: async () => {
+            const res = await supabase!
+              .from('companies')
+              .update({ branches: nextBranches })
+              .eq('id', companyId);
+            return res;
+          },
+          onError: (err) => {
+            notifyMutationError(err, 'common.saveFailed');
+          },
+          fallbackMessage: 'Failed to add company branch',
+          fallbackI18nKey: 'common.saveFailed',
+        });
+        if (!result.ok && !result.stale && result.error) {
+          throw result.error;
+        }
+        return;
+      }
+
       setState((prev) => ({
         ...prev,
         companies: prev.companies.map((c) =>
           c.id === companyId ? { ...c, branches: nextBranches } : c
         ),
       }));
-      if (isSupabaseConfigured && supabase && isUuid(state.user?.id) && isUuid(companyId)) {
-        try {
-          await supabase
-            .from('companies')
-            .update({ branches: nextBranches })
-            .eq('id', companyId);
-        } catch {
-          // Local state remains updated
-        }
-      }
     },
-    [state.user?.id]
+    [notifyMutationError]
   );
 
   const completeOnboarding = useCallback(
     async (patch: Partial<WorkerProfile>) => {
-      const curState = stateRef.current;
-      const userId = curState.user?.id ?? curState.profile.id;
-      const scheduleId = patch.wage_schedule_id ?? curState.profile.wage_schedule_id ?? 'rmg-2026';
-      const scheduleGrades = getGradesForSchedule(scheduleId);
-      const nextCompanyId =
-        patch.company_id !== undefined ? patch.company_id : curState.profile.company_id;
-      const matchedCompany = curState.companies.find((c) => c.id === nextCompanyId);
-      const isStarterCompany = INITIAL_COMPANIES.some((ic) => ic.id === nextCompanyId);
-      const resolvedCustomCompanyName =
-        patch.custom_company_name !== undefined
-          ? patch.custom_company_name
-          : matchedCompany && !isStarterCompany
-            ? matchedCompany.name
-            : isStarterCompany
-              ? ''
-              : curState.profile.custom_company_name ?? '';
-      const selectedGrade =
-        scheduleGrades.find((g) => g.id === patch.grade_id) ??
-        scheduleGrades.find((g) => g.id === curState.profile.grade_id) ??
-        scheduleGrades[scheduleGrades.length - 1];
-
-      const nextProfile: WorkerProfile = {
-        ...curState.profile,
-        ...patch,
-        id: userId,
-        custom_company_name: resolvedCustomCompanyName,
-        wage_schedule_id: scheduleId,
-        designation: patch.designation ?? getDefaultDesignationIdForGrade(selectedGrade.id),
-        snack_bill_rate:
-          patch.snack_bill_rate ?? curState.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
-        night_bill_rate:
-          patch.night_bill_rate ?? curState.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
-        base_salary:
-          patch.base_salary ??
-          selectedGrade.basic_wage +
-            selectedGrade.house_rent +
-            selectedGrade.medical +
-            selectedGrade.conveyance +
-            selectedGrade.food,
-      };
-
-      completedProfileUidRef.current = userId;
-      pendingProfileSyncUidRef.current = userId;
-      profileMutationSeqRef.current += 1;
-
-      setState((prev) => {
-        const nextState: PersistedState = {
-          ...prev,
-          hasCompletedProfile: true,
-          grades: scheduleGrades,
-          profile: nextProfile,
-          registeredAccounts: prev.registeredAccounts.map((acc) =>
-            acc.email === prev.user?.email
-              ? {
-                  ...acc,
-                  hasCompletedProfile: true,
-                  gender: normalizeGender(nextProfile.gender),
-                }
-              : acc
-          ),
+      const runRes = await mutationGuardRef.current.runExclusive('onboarding:complete', async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const prevSnapshot = {
+          hasCompletedProfile: curState.hasCompletedProfile,
+          grades: curState.grades,
+          profile: curState.profile,
+          registeredAccounts: curState.registeredAccounts,
+          completedUid: completedProfileUidRef.current,
+          pendingSyncUid: pendingProfileSyncUidRef.current,
         };
-        stateRef.current = nextState;
-        return nextState;
-      });
+        const scheduleId = patch.wage_schedule_id ?? curState.profile.wage_schedule_id ?? 'rmg-2026';
+        const scheduleGrades = getGradesForSchedule(scheduleId);
+        const nextCompanyId =
+          patch.company_id !== undefined ? patch.company_id : curState.profile.company_id;
+        const matchedCompany = curState.companies.find((c) => c.id === nextCompanyId);
+        const isStarterCompany = INITIAL_COMPANIES.some((ic) => ic.id === nextCompanyId);
+        const resolvedCustomCompanyName =
+          patch.custom_company_name !== undefined
+            ? patch.custom_company_name
+            : matchedCompany && !isStarterCompany
+              ? matchedCompany.name
+              : isStarterCompany
+                ? ''
+                : curState.profile.custom_company_name ?? '';
+        const selectedGrade =
+          scheduleGrades.find((g) => g.id === patch.grade_id) ??
+          scheduleGrades.find((g) => g.id === curState.profile.grade_id) ??
+          scheduleGrades[scheduleGrades.length - 1];
 
-      const opEpoch = authEpochRef.current;
-      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
-        try {
-          const { data: sessionRes } = await supabase.auth.getSession();
-          if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-          const activeSessionUser = sessionRes.session?.user;
-          if (activeSessionUser?.id === userId) {
+        const nextProfile: WorkerProfile = {
+          ...curState.profile,
+          ...patch,
+          id: userId,
+          custom_company_name: resolvedCustomCompanyName,
+          wage_schedule_id: scheduleId,
+          designation: patch.designation ?? getDefaultDesignationIdForGrade(selectedGrade.id),
+          snack_bill_rate:
+            patch.snack_bill_rate ?? curState.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
+          night_bill_rate:
+            patch.night_bill_rate ?? curState.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
+          base_salary:
+            patch.base_salary ??
+            selectedGrade.basic_wage +
+              selectedGrade.house_rent +
+              selectedGrade.medical +
+              selectedGrade.conveyance +
+              selectedGrade.food,
+        };
+
+        const applyRollback = () => {
+          completedProfileUidRef.current = prevSnapshot.completedUid;
+          pendingProfileSyncUidRef.current = prevSnapshot.pendingSyncUid;
+          profileMutationSeqRef.current += 1;
+          setState((prev) => {
+            const reverted: PersistedState = {
+              ...prev,
+              hasCompletedProfile: prevSnapshot.hasCompletedProfile,
+              grades: prevSnapshot.grades,
+              profile: prevSnapshot.profile,
+              registeredAccounts: prevSnapshot.registeredAccounts,
+            };
+            stateRef.current = reverted;
+            return reverted;
+          });
+        };
+
+        completedProfileUidRef.current = userId;
+        pendingProfileSyncUidRef.current = userId;
+        profileMutationSeqRef.current += 1;
+
+        setState((prev) => {
+          const nextState: PersistedState = {
+            ...prev,
+            hasCompletedProfile: true,
+            grades: scheduleGrades,
+            profile: nextProfile,
+            registeredAccounts: prev.registeredAccounts.map((acc) =>
+              acc.email === prev.user?.email
+                ? {
+                    ...acc,
+                    hasCompletedProfile: true,
+                    gender: normalizeGender(nextProfile.gender),
+                  }
+                : acc
+            ),
+          };
+          stateRef.current = nextState;
+          return nextState;
+        });
+
+        const opEpoch = authEpochRef.current;
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            const { data: sessionRes, error: sessionErr } = await supabase.auth.getSession();
+            if (sessionErr) {
+              throw new MutationError(
+                classifySupabaseError(sessionErr, 'Session verification failed', 'common.permissionDenied')
+              );
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const activeSessionUser = sessionRes.session?.user;
+            if (!activeSessionUser || activeSessionUser.id !== userId) {
+              throw new MutationError(
+                classifySupabaseError(
+                  { code: '42501', message: 'Not authorized for active profile' },
+                  'Not authorized for active profile',
+                  'common.permissionDenied'
+                )
+              );
+            }
             const { error: userUpsertErr } = await supabase.from('users').upsert(
               {
                 id: userId,
@@ -1561,107 +1707,147 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             let { error: profileError } = await supabase
               .from('profiles')
               .upsert(profilePayload, { onConflict: 'id' });
-            if (profileError && /column|schema cache/i.test(profileError.message)) {
+            if (profileError && isSchemaColumnFallbackError(profileError)) {
               const { gender: _ignoredGender, ...fallbackPayload } = profilePayload;
               ({ error: profileError } = await supabase
                 .from('profiles')
                 .upsert(fallbackPayload, { onConflict: 'id' }));
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-            const dbSynced = !profileError;
-            if (profileError) {
-              notifyNetworkFailure();
-            } else if (pendingProfileSyncUidRef.current === userId) {
+            assertSupabaseSuccess({ error: profileError }, 'Failed to save profile', 'common.saveFailed');
+
+            if (pendingProfileSyncUidRef.current === userId) {
               pendingProfileSyncUidRef.current = null;
             }
             profileMutationSeqRef.current += 1;
+
+            // Secondary auth metadata sync; warn without rolling back a confirmed DB write
             const { error: metaErr } = await supabase.auth.updateUser({
               data: {
                 gender: normalizeGender(nextProfile.gender),
-                sm_profile_meta: extractProfileMeta(nextProfile, true, { dbSynced }),
+                sm_profile_meta: extractProfileMeta(nextProfile, true, { dbSynced: true }),
               },
             });
             if (metaErr) {
-              notifyNetworkFailure();
+              console.warn('Auth metadata sync warning after onboarding save:', metaErr.message);
             }
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            applyRollback();
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
           }
-        } catch {
-          notifyNetworkFailure();
         }
-      }
+      });
+      void runRes;
     },
-    [language, notifyNetworkFailure]
+    [language, notifyMutationError]
   );
 
   const updateProfile = useCallback(
     async (patch: Partial<WorkerProfile>) => {
-      const curState = stateRef.current;
-      const prevProfile = curState.profile;
-      const nextScheduleId = patch.wage_schedule_id ?? prevProfile.wage_schedule_id ?? 'rmg-2026';
-      const nextGrades = getGradesForSchedule(nextScheduleId);
-      const nextGradeId = patch.grade_id ?? prevProfile.grade_id;
-      const gradeOrScheduleChanged =
-        (patch.wage_schedule_id !== undefined &&
-          patch.wage_schedule_id !== prevProfile.wage_schedule_id) ||
-        (patch.grade_id !== undefined && patch.grade_id !== prevProfile.grade_id);
-      const nextGrade = nextGradeId ? nextGrades.find((g) => g.id === nextGradeId) : undefined;
-      const computedBase =
-        gradeOrScheduleChanged && nextGrade
-          ? nextGrade.basic_wage +
-            nextGrade.house_rent +
-            nextGrade.medical +
-            nextGrade.conveyance +
-            nextGrade.food
-          : prevProfile.base_salary;
-
-      const resolvedUid = curState.user?.id ?? prevProfile.id;
-      const nextCompanyId =
-        patch.company_id !== undefined ? patch.company_id : prevProfile.company_id;
-      const matchedCompany = curState.companies.find((c) => c.id === nextCompanyId);
-      const isStarterCompany = INITIAL_COMPANIES.some((ic) => ic.id === nextCompanyId);
-      const resolvedCustomCompanyName =
-        patch.custom_company_name !== undefined
-          ? patch.custom_company_name
-          : patch.company_id !== undefined
-            ? matchedCompany && !isStarterCompany
-              ? matchedCompany.name
-              : ''
-            : prevProfile.custom_company_name ?? '';
-
-      const nextProfileSnapshot: WorkerProfile = {
-        ...prevProfile,
-        ...patch,
-        id: resolvedUid,
-        custom_company_name: resolvedCustomCompanyName,
-        wage_schedule_id: nextScheduleId,
-        base_salary: patch.base_salary ?? computedBase,
-      };
-
-      profileMutationSeqRef.current += 1;
-      pendingProfileSyncUidRef.current = resolvedUid;
-
-      setState((prev) => {
-        const nextState: PersistedState = {
-          ...prev,
-          grades: nextGrades,
-          profile: nextProfileSnapshot,
-          registeredAccounts: prev.registeredAccounts.map((acc) =>
-            acc.email === prev.user?.email
-              ? { ...acc, gender: normalizeGender(nextProfileSnapshot.gender) }
-              : acc
-          ),
+      const runRes = await mutationGuardRef.current.runExclusive('profile:update', async () => {
+        const curState = stateRef.current;
+        const prevProfile = curState.profile;
+        const prevSnapshot = {
+          grades: curState.grades,
+          profile: prevProfile,
+          registeredAccounts: curState.registeredAccounts,
+          pendingSyncUid: pendingProfileSyncUidRef.current,
         };
-        stateRef.current = nextState;
-        return nextState;
-      });
+        const nextScheduleId = patch.wage_schedule_id ?? prevProfile.wage_schedule_id ?? 'rmg-2026';
+        const nextGrades = getGradesForSchedule(nextScheduleId);
+        const nextGradeId = patch.grade_id ?? prevProfile.grade_id;
+        const gradeOrScheduleChanged =
+          (patch.wage_schedule_id !== undefined &&
+            patch.wage_schedule_id !== prevProfile.wage_schedule_id) ||
+          (patch.grade_id !== undefined && patch.grade_id !== prevProfile.grade_id);
+        const nextGrade = nextGradeId ? nextGrades.find((g) => g.id === nextGradeId) : undefined;
+        const computedBase =
+          gradeOrScheduleChanged && nextGrade
+            ? nextGrade.basic_wage +
+              nextGrade.house_rent +
+              nextGrade.medical +
+              nextGrade.conveyance +
+              nextGrade.food
+            : prevProfile.base_salary;
 
-      const opEpoch = authEpochRef.current;
-      if (supabase && canMutateSupabaseForUser(nextProfileSnapshot.id, isSupabaseConfigured)) {
-        try {
-          const { data: sessionRes } = await supabase.auth.getSession();
-          if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-          const activeSessionUser = sessionRes.session?.user;
-          if (activeSessionUser?.id === nextProfileSnapshot.id) {
+        const resolvedUid = curState.user?.id ?? prevProfile.id;
+        const nextCompanyId =
+          patch.company_id !== undefined ? patch.company_id : prevProfile.company_id;
+        const matchedCompany = curState.companies.find((c) => c.id === nextCompanyId);
+        const isStarterCompany = INITIAL_COMPANIES.some((ic) => ic.id === nextCompanyId);
+        const resolvedCustomCompanyName =
+          patch.custom_company_name !== undefined
+            ? patch.custom_company_name
+            : patch.company_id !== undefined
+              ? matchedCompany && !isStarterCompany
+                ? matchedCompany.name
+                : ''
+              : prevProfile.custom_company_name ?? '';
+
+        const nextProfileSnapshot: WorkerProfile = {
+          ...prevProfile,
+          ...patch,
+          id: resolvedUid,
+          custom_company_name: resolvedCustomCompanyName,
+          wage_schedule_id: nextScheduleId,
+          base_salary: patch.base_salary ?? computedBase,
+        };
+
+        const applyRollback = () => {
+          pendingProfileSyncUidRef.current = prevSnapshot.pendingSyncUid;
+          profileMutationSeqRef.current += 1;
+          setState((prev) => {
+            const reverted: PersistedState = {
+              ...prev,
+              grades: prevSnapshot.grades,
+              profile: prevSnapshot.profile,
+              registeredAccounts: prevSnapshot.registeredAccounts,
+            };
+            stateRef.current = reverted;
+            return reverted;
+          });
+        };
+
+        profileMutationSeqRef.current += 1;
+        pendingProfileSyncUidRef.current = resolvedUid;
+
+        setState((prev) => {
+          const nextState: PersistedState = {
+            ...prev,
+            grades: nextGrades,
+            profile: nextProfileSnapshot,
+            registeredAccounts: prev.registeredAccounts.map((acc) =>
+              acc.email === prev.user?.email
+                ? { ...acc, gender: normalizeGender(nextProfileSnapshot.gender) }
+                : acc
+            ),
+          };
+          stateRef.current = nextState;
+          return nextState;
+        });
+
+        const opEpoch = authEpochRef.current;
+        if (supabase && canMutateSupabaseForUser(nextProfileSnapshot.id, isSupabaseConfigured)) {
+          try {
+            const { data: sessionRes, error: sessionErr } = await supabase.auth.getSession();
+            if (sessionErr) {
+              throw new MutationError(
+                classifySupabaseError(sessionErr, 'Session verification failed', 'common.permissionDenied')
+              );
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const activeSessionUser = sessionRes.session?.user;
+            if (!activeSessionUser || activeSessionUser.id !== nextProfileSnapshot.id) {
+              throw new MutationError(
+                classifySupabaseError(
+                  { code: '42501', message: 'Not authorized for active profile' },
+                  'Not authorized for active profile',
+                  'common.permissionDenied'
+                )
+              );
+            }
             const { error: userUpsertErr } = await supabase.from('users').upsert(
               {
                 id: nextProfileSnapshot.id,
@@ -1678,36 +1864,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             let { error: profileError } = await supabase
               .from('profiles')
               .upsert(profilePayload, { onConflict: 'id' });
-            if (profileError && /column|schema cache/i.test(profileError.message)) {
+            if (profileError && isSchemaColumnFallbackError(profileError)) {
               const { gender: _ignoredGender, ...fallbackPayload } = profilePayload;
               ({ error: profileError } = await supabase
                 .from('profiles')
                 .upsert(fallbackPayload, { onConflict: 'id' }));
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-            const dbSynced = !profileError;
-            if (profileError) {
-              notifyNetworkFailure();
-            } else if (pendingProfileSyncUidRef.current === nextProfileSnapshot.id) {
+            assertSupabaseSuccess({ error: profileError }, 'Failed to update profile', 'common.saveFailed');
+
+            if (pendingProfileSyncUidRef.current === nextProfileSnapshot.id) {
               pendingProfileSyncUidRef.current = null;
             }
             profileMutationSeqRef.current += 1;
+
+            // Secondary auth metadata sync; warn without rolling back a confirmed DB write
             const { error: metaErr } = await supabase.auth.updateUser({
               data: {
                 gender: normalizeGender(nextProfileSnapshot.gender),
-                sm_profile_meta: extractProfileMeta(nextProfileSnapshot, true, { dbSynced }),
+                sm_profile_meta: extractProfileMeta(nextProfileSnapshot, true, { dbSynced: true }),
               },
             });
             if (metaErr) {
-              notifyNetworkFailure();
+              console.warn('Auth metadata sync warning after profile update:', metaErr.message);
             }
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            applyRollback();
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
           }
-        } catch {
-          notifyNetworkFailure();
         }
-      }
+      });
+      void runRes;
     },
-    [language, notifyNetworkFailure]
+    [language, notifyMutationError]
   );
 
   const markQuickAttendance = useCallback(
@@ -1716,32 +1907,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       status: AttendanceStatus;
       isHolidayAdjustment?: boolean;
     }) => {
-      const curState = stateRef.current;
-      const userId = curState.user?.id ?? curState.profile.id;
-      const existingAtt = curState.attendance.find((a) => a.date === params.date);
-      const preservedNote = existingAtt?.note ?? '';
-      const isHolidayAdj = Boolean(params.isHolidayAdjustment);
-      const resolvedDutyType: AttendanceDutyType =
-        params.status === 'holiday_duty' ? 'holiday_duty' : 'normal';
+      await mutationGuardRef.current.runExclusive(`daylog:${params.date}`, async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const opEpoch = authEpochRef.current;
+        const existingAtt = curState.attendance.find((a) => a.date === params.date);
+        const preservedNote = existingAtt?.note ?? '';
+        const isHolidayAdj = Boolean(params.isHolidayAdjustment);
+        const resolvedDutyType: AttendanceDutyType =
+          params.status === 'holiday_duty' ? 'holiday_duty' : 'normal';
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        try {
-          const { error: attErr } = await supabase.from('attendance').upsert(
-            {
-              user_id: userId,
-              date: params.date,
-              status: params.status,
-              note: preservedNote,
-              is_holiday_adjustment: isHolidayAdj,
-              duty_type: resolvedDutyType,
-              alternative_holiday_date: null,
-              holiday_reason: '',
-            },
-            { onConflict: 'user_id,date' }
-          );
-          const attOp =
-            attErr && /column|schema cache/i.test(attErr.message)
-              ? supabase.from('attendance').upsert(
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            const attRes = await supabase.from('attendance').upsert(
+              {
+                user_id: userId,
+                date: params.date,
+                status: params.status,
+                note: preservedNote,
+                is_holiday_adjustment: isHolidayAdj,
+                duty_type: resolvedDutyType,
+                alternative_holiday_date: null,
+                holiday_reason: '',
+              },
+              { onConflict: 'user_id,date' }
+            );
+            if (attRes.error) {
+              if (isSchemaColumnFallbackError(attRes.error)) {
+                const fallbackRes = await supabase.from('attendance').upsert(
                   {
                     user_id: userId,
                     date: params.date,
@@ -1750,54 +1943,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     is_holiday_adjustment: isHolidayAdj,
                   },
                   { onConflict: 'user_id,date' }
-                )
-              : Promise.resolve();
-          if (params.status === 'absent') {
-            await Promise.all([
-              attOp,
-              supabase.from('overtime').delete().eq('user_id', userId).eq('date', params.date),
-            ]);
-          } else {
-            await attOp;
+                );
+                assertSupabaseSuccess(fallbackRes, 'Failed to save attendance', 'common.saveFailed');
+              } else {
+                assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
+              }
+            }
+            if (params.status === 'absent') {
+              const delOtRes = await supabase
+                .from('overtime')
+                .delete()
+                .eq('user_id', userId)
+                .eq('date', params.date);
+              assertSupabaseSuccess(delOtRes, 'Failed to clear overtime for absent day', 'common.deleteFailed');
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
           }
-        } catch {
-          notifyNetworkFailure();
         }
-      }
 
-      setState((prev) => {
-        const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
-        const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
-        const attRecord: AttendanceRecord = {
-          id: existingIdx >= 0 ? prev.attendance[existingIdx].id : `att-${Date.now()}`,
-          user_id: userId,
-          date: params.date,
-          status: params.status,
-          note: existingNote,
-          is_holiday_adjustment: isHolidayAdj,
-          duty_type: resolvedDutyType,
-          alternative_holiday_date: null,
-          holiday_reason: '',
-          alternative_holiday_status: null,
-        };
-        const nextAttendance =
-          existingIdx >= 0
-            ? prev.attendance.map((a, idx) => (idx === existingIdx ? attRecord : a))
-            : [attRecord, ...prev.attendance];
+        setState((prev) => {
+          const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
+          const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
+          const attRecord: AttendanceRecord = {
+            id: existingIdx >= 0 ? prev.attendance[existingIdx].id : `att-${Date.now()}`,
+            user_id: userId,
+            date: params.date,
+            status: params.status,
+            note: existingNote,
+            is_holiday_adjustment: isHolidayAdj,
+            duty_type: resolvedDutyType,
+            alternative_holiday_date: null,
+            holiday_reason: '',
+            alternative_holiday_status: null,
+          };
+          const nextAttendance =
+            existingIdx >= 0
+              ? prev.attendance.map((a, idx) => (idx === existingIdx ? attRecord : a))
+              : [attRecord, ...prev.attendance];
 
-        const nextOvertime =
-          params.status === 'absent'
-            ? prev.overtime.filter((o) => o.date !== params.date)
-            : prev.overtime;
+          const nextOvertime =
+            params.status === 'absent'
+              ? prev.overtime.filter((o) => o.date !== params.date)
+              : prev.overtime;
 
-        return {
-          ...prev,
-          attendance: nextAttendance,
-          overtime: nextOvertime,
-        };
+          return {
+            ...prev,
+            attendance: nextAttendance,
+            overtime: nextOvertime,
+          };
+        });
       });
     },
-    [notifyNetworkFailure]
+    [notifyMutationError]
   );
 
   const upsertOvertimeOnly = useCallback(
@@ -1813,50 +2014,123 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       overtimeBreakDuration?: number;
       removeExistingAttendance?: boolean;
     }) => {
-      const userId = state.user?.id ?? state.profile.id;
-      const hourlyRate = calculateHourlyOtRate(
-        activeGrade.basic_wage,
-        state.profile.custom_ot_rate,
-        state.profile.dearness_allowance ?? 0
-      );
-      const effectiveHours = Math.min(
-        16,
-        Math.max(0, Number.isFinite(params.hours) ? params.hours : 0)
-      );
-      const clampedBreakDuration = Math.min(
-        360,
-        Math.max(0, Math.round(params.overtimeBreakDuration ?? 0))
-      );
-      const otCalc = calculateDailyOtAmount({
-        hours: effectiveHours,
-        hourlyOtRate: hourlyRate,
-        snackBill: params.snackBill,
-        nightBill: params.nightBill,
-        snackAmount: state.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
-        nightAmount: state.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
-      });
+      await mutationGuardRef.current.runExclusive(`daylog:${params.date}`, async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const opEpoch = authEpochRef.current;
+        const hourlyRate = calculateHourlyOtRate(
+          activeGrade.basic_wage,
+          curState.profile.custom_ot_rate,
+          curState.profile.dearness_allowance ?? 0
+        );
+        const effectiveHours = Math.min(
+          16,
+          Math.max(0, Number.isFinite(params.hours) ? params.hours : 0)
+        );
+        const clampedBreakDuration = Math.min(
+          360,
+          Math.max(0, Math.round(params.overtimeBreakDuration ?? 0))
+        );
+        const otCalc = calculateDailyOtAmount({
+          hours: effectiveHours,
+          hourlyOtRate: hourlyRate,
+          snackBill: params.snackBill,
+          nightBill: params.nightBill,
+          snackAmount: curState.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
+          nightAmount: curState.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
+        });
 
-      const resolvedDutyType: OvertimeDutyType = params.dutyType ?? 'overtime_duty';
-      const isStrictOvertimeOnly = resolvedDutyType === 'overtime_duty';
-      const shouldRemoveAttendance = Boolean(params.removeExistingAttendance);
-      const needsAttendanceFallback =
-        !isStrictOvertimeOnly &&
-        !shouldRemoveAttendance &&
-        !stateRef.current.attendance.some((a) => a.date === params.date) &&
-        (effectiveHours > 0 || params.snackBill || params.nightBill);
+        const resolvedDutyType: OvertimeDutyType = params.dutyType ?? 'overtime_duty';
+        const isStrictOvertimeOnly = resolvedDutyType === 'overtime_duty';
+        const shouldRemoveAttendance = Boolean(params.removeExistingAttendance);
+        const needsAttendanceFallback =
+          !isStrictOvertimeOnly &&
+          !shouldRemoveAttendance &&
+          !curState.attendance.some((a) => a.date === params.date) &&
+          (effectiveHours > 0 || params.snackBill || params.nightBill);
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        try {
-          if (shouldRemoveAttendance) {
-            await supabase
-              .from('attendance')
-              .delete()
-              .eq('user_id', userId)
-              .eq('date', params.date);
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            if (shouldRemoveAttendance) {
+              const delAttRes = await supabase
+                .from('attendance')
+                .delete()
+                .eq('user_id', userId)
+                .eq('date', params.date);
+              assertSupabaseSuccess(delAttRes, 'Failed to remove attendance record', 'common.deleteFailed');
+            }
+
+            if (effectiveHours > 0 || params.snackBill || params.nightBill) {
+              const fullOtPayload = {
+                user_id: userId,
+                date: params.date,
+                hours: effectiveHours,
+                snack_bill: params.snackBill,
+                night_bill: params.nightBill,
+                calculated_amount: otCalc.total,
+                duty_type: resolvedDutyType,
+                overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                overtime_start_time: params.overtimeStartTime ?? null,
+                overtime_end_time: params.overtimeEndTime ?? null,
+                overtime_break_duration: clampedBreakDuration,
+              };
+              const otRes = await supabase
+                .from('overtime')
+                .upsert(fullOtPayload, { onConflict: 'user_id,date' });
+              if (otRes.error) {
+                if (isSchemaColumnFallbackError(otRes.error)) {
+                  const fallbackOtRes = await supabase.from('overtime').upsert(
+                    {
+                      user_id: userId,
+                      date: params.date,
+                      hours: effectiveHours,
+                      snack_bill: params.snackBill,
+                      night_bill: params.nightBill,
+                      calculated_amount: otCalc.total,
+                    },
+                    { onConflict: 'user_id,date' }
+                  );
+                  assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                } else {
+                  assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                }
+              }
+            } else {
+              const delOtRes = await supabase
+                .from('overtime')
+                .delete()
+                .eq('user_id', userId)
+                .eq('date', params.date);
+              assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
+            }
+
+            if (needsAttendanceFallback) {
+              const attFallbackRes = await supabase.from('attendance').upsert(
+                {
+                  user_id: userId,
+                  date: params.date,
+                  status: 'present',
+                  note: '',
+                  is_holiday_adjustment: false,
+                },
+                { onConflict: 'user_id,date' }
+              );
+              assertSupabaseSuccess(attFallbackRes, 'Failed to save attendance', 'common.saveFailed');
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
           }
+        }
 
+        setState((prev) => {
+          const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+          let nextOvertime = prev.overtime;
           if (effectiveHours > 0 || params.snackBill || params.nightBill) {
-            const fullOtPayload = {
+            const otRecord: OvertimeRecord = {
+              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
               user_id: userId,
               date: params.date,
               hours: effectiveHours,
@@ -1869,184 +2143,222 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               overtime_end_time: params.overtimeEndTime ?? null,
               overtime_break_duration: clampedBreakDuration,
             };
-            const { error: otErr } = await supabase
-              .from('overtime')
-              .upsert(fullOtPayload, { onConflict: 'user_id,date' });
-            if (otErr && /column|schema cache/i.test(otErr.message)) {
-              await supabase.from('overtime').upsert(
-                {
-                  user_id: userId,
-                  date: params.date,
-                  hours: effectiveHours,
-                  snack_bill: params.snackBill,
-                  night_bill: params.nightBill,
-                  calculated_amount: otCalc.total,
-                },
-                { onConflict: 'user_id,date' }
-              );
-            }
-          } else {
-            await supabase
-              .from('overtime')
-              .delete()
-              .eq('user_id', userId)
-              .eq('date', params.date);
+            nextOvertime =
+              existingOtIdx >= 0
+                ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
+                : [otRecord, ...prev.overtime];
+          } else if (existingOtIdx >= 0) {
+            nextOvertime = prev.overtime.filter((_, idx) => idx !== existingOtIdx);
           }
 
-          if (needsAttendanceFallback) {
-            await supabase.from('attendance').upsert(
+          let nextAttendance = prev.attendance;
+          if (shouldRemoveAttendance) {
+            nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
+          } else if (needsAttendanceFallback) {
+            nextAttendance = [
               {
+                id: `att-${Date.now()}`,
                 user_id: userId,
                 date: params.date,
-                status: 'present',
+                status: 'present' as AttendanceStatus,
                 note: '',
                 is_holiday_adjustment: false,
+                duty_type: 'normal',
               },
-              { onConflict: 'user_id,date' }
-            );
+              ...prev.attendance,
+            ];
           }
-        } catch {
-          notifyNetworkFailure();
-        }
-      }
 
-      setState((prev) => {
-        const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
-        let nextOvertime = prev.overtime;
-        if (effectiveHours > 0 || params.snackBill || params.nightBill) {
-          const otRecord: OvertimeRecord = {
-            id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
-            user_id: userId,
-            date: params.date,
-            hours: effectiveHours,
-            snack_bill: params.snackBill,
-            night_bill: params.nightBill,
-            calculated_amount: otCalc.total,
-            duty_type: resolvedDutyType,
-            overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
-            overtime_start_time: params.overtimeStartTime ?? null,
-            overtime_end_time: params.overtimeEndTime ?? null,
-            overtime_break_duration: clampedBreakDuration,
+          return {
+            ...prev,
+            attendance: nextAttendance,
+            overtime: nextOvertime,
           };
-          nextOvertime =
-            existingOtIdx >= 0
-              ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
-              : [otRecord, ...prev.overtime];
-        } else if (existingOtIdx >= 0) {
-          nextOvertime = prev.overtime.filter((_, idx) => idx !== existingOtIdx);
-        }
-
-        let nextAttendance = prev.attendance;
-        if (shouldRemoveAttendance) {
-          nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
-        } else if (needsAttendanceFallback) {
-          nextAttendance = [
-            {
-              id: `att-${Date.now()}`,
-              user_id: userId,
-              date: params.date,
-              status: 'present' as AttendanceStatus,
-              note: '',
-              is_holiday_adjustment: false,
-              duty_type: 'normal',
-            },
-            ...prev.attendance,
-          ];
-        }
-
-        return {
-          ...prev,
-          attendance: nextAttendance,
-          overtime: nextOvertime,
-        };
+        });
       });
     },
-    [
-      activeGrade.basic_wage,
-      notifyNetworkFailure,
-      state.profile.custom_ot_rate,
-      state.profile.dearness_allowance,
-      state.profile.id,
-      state.profile.night_bill_rate,
-      state.profile.snack_bill_rate,
-      state.user?.id,
-    ]
+    [activeGrade.basic_wage, notifyMutationError]
   );
 
   const deleteDayLog = useCallback(
     async (date: string) => {
-      const userId = state.user?.id ?? state.profile.id;
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        try {
-          await Promise.all([
-            supabase.from('attendance').delete().eq('user_id', userId).eq('date', date),
-            supabase.from('overtime').delete().eq('user_id', userId).eq('date', date),
-          ]);
-        } catch {
-          notifyNetworkFailure();
+      await mutationGuardRef.current.runExclusive(`daylog-delete:${date}`, async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const opEpoch = authEpochRef.current;
+
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            const [attDelRes, otDelRes] = await Promise.all([
+              supabase.from('attendance').delete().eq('user_id', userId).eq('date', date),
+              supabase.from('overtime').delete().eq('user_id', userId).eq('date', date),
+            ]);
+            assertSupabaseSuccess(attDelRes, 'Failed to delete attendance record', 'common.deleteFailed');
+            assertSupabaseSuccess(otDelRes, 'Failed to delete overtime record', 'common.deleteFailed');
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.deleteFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
+          }
         }
-      }
-      setState((prev) => ({
-        ...prev,
-        attendance: prev.attendance.filter((a) => a.date !== date),
-        overtime: prev.overtime.filter((o) => o.date !== date),
-      }));
+
+        setState((prev) => ({
+          ...prev,
+          attendance: prev.attendance.filter((a) => a.date !== date),
+          overtime: prev.overtime.filter((o) => o.date !== date),
+        }));
+      });
     },
-    [notifyNetworkFailure, state.profile.id, state.user?.id]
+    [notifyMutationError]
   );
 
-  const markNotificationRead = useCallback((id: string) => {
-    const cur = stateRef.current;
-    const target = cur.notifications.find((n) => n.id === id);
-    const uid = cur.user?.id;
-    const shouldMarkGlobal = Boolean(target?.is_global && !cur.readGlobalNotificationIds.includes(id));
-    const nextReadGlobals = shouldMarkGlobal
-      ? [...cur.readGlobalNotificationIds, id]
-      : cur.readGlobalNotificationIds;
+  const markNotificationRead = useCallback(
+    (id: string) => {
+      const cur = stateRef.current;
+      const target = cur.notifications.find((n) => n.id === id);
+      const uid = cur.user?.id;
+      const prevReadGlobals = cur.readGlobalNotificationIds;
+      const wasRead = Boolean(target?.is_read);
+      const shouldMarkGlobal = Boolean(target?.is_global && !prevReadGlobals.includes(id));
+      const nextReadGlobals = shouldMarkGlobal ? [...prevReadGlobals, id] : prevReadGlobals;
+      const shouldUpdateRow = Boolean(target && !target.is_global && isUuid(id));
 
-    setState((prev) => {
-      const prevTarget = prev.notifications.find((n) => n.id === id);
-      const updatedGlobals =
-        prevTarget?.is_global && !prev.readGlobalNotificationIds.includes(id)
-          ? [...prev.readGlobalNotificationIds, id]
-          : prev.readGlobalNotificationIds;
-      return {
-        ...prev,
-        readGlobalNotificationIds: updatedGlobals,
-        notifications: prev.notifications.map((n) =>
-          n.id === id ? { ...n, is_read: true } : n
-        ),
-      };
-    });
+      if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured) && (shouldUpdateRow || shouldMarkGlobal)) {
+        void executeOptimisticWithRollback({
+          getEpoch: () => authEpochRef.current,
+          applyOptimistic: () => {
+            setState((prev) => {
+              const prevTarget = prev.notifications.find((n) => n.id === id);
+              const updatedGlobals =
+                prevTarget?.is_global && !prev.readGlobalNotificationIds.includes(id)
+                  ? [...prev.readGlobalNotificationIds, id]
+                  : prev.readGlobalNotificationIds;
+              return {
+                ...prev,
+                readGlobalNotificationIds: updatedGlobals,
+                notifications: prev.notifications.map((n) =>
+                  n.id === id ? { ...n, is_read: true } : n
+                ),
+              };
+            });
+          },
+          rollback: () => {
+            setState((prev) => ({
+              ...prev,
+              readGlobalNotificationIds: prevReadGlobals,
+              notifications: prev.notifications.map((n) =>
+                n.id === id ? { ...n, is_read: wasRead } : n
+              ),
+            }));
+          },
+          remoteWrite: async () => {
+            if (shouldUpdateRow) {
+              const res = await supabase!
+                .from('notifications')
+                .update({ is_read: true })
+                .eq('id', id)
+                .eq('user_id', uid!);
+              if (res.error) return res;
+            }
+            if (shouldMarkGlobal) {
+              const res = await supabase!
+                .from('worker_preferences')
+                .upsert(
+                  { user_id: uid!, read_global_notification_ids: nextReadGlobals },
+                  { onConflict: 'user_id' }
+                );
+              if (res.error) return res;
+            }
+          },
+          onError: (err) => {
+            notifyMutationError(err, 'common.saveFailed');
+          },
+          fallbackMessage: 'Failed to mark notification as read',
+          fallbackI18nKey: 'common.saveFailed',
+        });
+        return;
+      }
 
-    if (isSupabaseConfigured && supabase && isUuid(uid)) {
-      if (target && !target.is_global && isUuid(id)) {
-        supabase
-          .from('notifications')
-          .update({ is_read: true })
-          .eq('id', id)
-          .eq('user_id', uid)
-          .then(() => undefined);
-      }
-      if (shouldMarkGlobal) {
-        supabase
-          .from('worker_preferences')
-          .upsert(
-            { user_id: uid, read_global_notification_ids: nextReadGlobals },
-            { onConflict: 'user_id' }
-          )
-          .then(() => undefined);
-      }
-    }
-  }, []);
+      setState((prev) => {
+        const prevTarget = prev.notifications.find((n) => n.id === id);
+        const updatedGlobals =
+          prevTarget?.is_global && !prev.readGlobalNotificationIds.includes(id)
+            ? [...prev.readGlobalNotificationIds, id]
+            : prev.readGlobalNotificationIds;
+        return {
+          ...prev,
+          readGlobalNotificationIds: updatedGlobals,
+          notifications: prev.notifications.map((n) =>
+            n.id === id ? { ...n, is_read: true } : n
+          ),
+        };
+      });
+    },
+    [notifyMutationError]
+  );
 
   const markAllNotificationsRead = useCallback(() => {
     const cur = stateRef.current;
     const uid = cur.user?.id;
+    const prevReadGlobals = cur.readGlobalNotificationIds;
+    const prevUnreadIds = cur.notifications.filter((n) => !n.is_read).map((n) => n.id);
     const globalIds = cur.notifications.filter((n) => n.is_global).map((n) => n.id);
-    const mergedGlobals = Array.from(
-      new Set([...cur.readGlobalNotificationIds, ...globalIds])
-    );
+    const mergedGlobals = Array.from(new Set([...prevReadGlobals, ...globalIds]));
+    const needsGlobalsWrite = mergedGlobals.length > prevReadGlobals.length;
+
+    if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
+      void executeOptimisticWithRollback({
+        getEpoch: () => authEpochRef.current,
+        applyOptimistic: () => {
+          setState((prev) => {
+            const prevGlobalIds = prev.notifications.filter((n) => n.is_global).map((n) => n.id);
+            const nextMergedGlobals = Array.from(
+              new Set([...prev.readGlobalNotificationIds, ...prevGlobalIds])
+            );
+            return {
+              ...prev,
+              readGlobalNotificationIds: nextMergedGlobals,
+              notifications: prev.notifications.map((n) => ({ ...n, is_read: true })),
+            };
+          });
+        },
+        rollback: () => {
+          const unreadSet = new Set(prevUnreadIds);
+          setState((prev) => ({
+            ...prev,
+            readGlobalNotificationIds: prevReadGlobals,
+            notifications: prev.notifications.map((n) =>
+              unreadSet.has(n.id) ? { ...n, is_read: false } : n
+            ),
+          }));
+        },
+        remoteWrite: async () => {
+          const updateRes = await supabase!
+            .from('notifications')
+            .update({ is_read: true })
+            .eq('user_id', uid!)
+            .eq('is_read', false);
+          if (updateRes.error) return updateRes;
+
+          if (needsGlobalsWrite) {
+            const prefRes = await supabase!
+              .from('worker_preferences')
+              .upsert(
+                { user_id: uid!, read_global_notification_ids: mergedGlobals },
+                { onConflict: 'user_id' }
+              );
+            if (prefRes.error) return prefRes;
+          }
+        },
+        onError: (err) => {
+          notifyMutationError(err, 'common.saveFailed');
+        },
+        fallbackMessage: 'Failed to mark notifications as read',
+        fallbackI18nKey: 'common.saveFailed',
+      });
+      return;
+    }
 
     setState((prev) => {
       const prevGlobalIds = prev.notifications.filter((n) => n.is_global).map((n) => n.id);
@@ -2059,67 +2371,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifications: prev.notifications.map((n) => ({ ...n, is_read: true })),
       };
     });
+  }, [notifyMutationError]);
 
-    if (isSupabaseConfigured && supabase && isUuid(uid)) {
-      supabase
-        .from('notifications')
-        .update({ is_read: true })
-        .eq('user_id', uid)
-        .eq('is_read', false)
-        .then(() => undefined);
+  const dismissNotification = useCallback(
+    async (id: string) => {
+      await mutationGuardRef.current.runExclusive(`notif-dismiss:${id}`, async () => {
+        const cur = stateRef.current;
+        const target = cur.notifications.find((n) => n.id === id);
+        const uid = cur.user?.id;
+        const opEpoch = authEpochRef.current;
+        const shouldPersistDismiss = !cur.dismissedNotificationIds.includes(id);
+        const nextDismissed = shouldPersistDismiss
+          ? [...cur.dismissedNotificationIds, id]
+          : cur.dismissedNotificationIds;
 
-      if (mergedGlobals.length > cur.readGlobalNotificationIds.length) {
-        supabase
-          .from('worker_preferences')
-          .upsert(
-            { user_id: uid, read_global_notification_ids: mergedGlobals },
-            { onConflict: 'user_id' }
-          )
-          .then(() => undefined);
-      }
-    }
-  }, []);
-
-  const dismissNotification = useCallback(async (id: string) => {
-    const cur = stateRef.current;
-    const target = cur.notifications.find((n) => n.id === id);
-    const uid = cur.user?.id;
-    const shouldPersistDismiss = !cur.dismissedNotificationIds.includes(id);
-    const nextDismissed = shouldPersistDismiss
-      ? [...cur.dismissedNotificationIds, id]
-      : cur.dismissedNotificationIds;
-
-    setState((prev) => ({
-      ...prev,
-      dismissedNotificationIds: prev.dismissedNotificationIds.includes(id)
-        ? prev.dismissedNotificationIds
-        : [...prev.dismissedNotificationIds, id],
-      notifications: prev.notifications.filter((n) => n.id !== id),
-    }));
-
-    if (isSupabaseConfigured && supabase && isUuid(uid)) {
-      if (!target?.is_global && isUuid(id)) {
-        try {
-          await supabase
-            .from('notifications')
-            .delete()
-            .eq('id', id)
-            .eq('user_id', uid);
-        } catch {
-          notifyNetworkFailure();
+        if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
+          try {
+            if (!target?.is_global && isUuid(id)) {
+              const delRes = await supabase
+                .from('notifications')
+                .delete()
+                .eq('id', id)
+                .eq('user_id', uid!);
+              assertSupabaseSuccess(delRes, 'Failed to dismiss notification', 'common.deleteFailed');
+            }
+            if (shouldPersistDismiss) {
+              const prefRes = await supabase
+                .from('worker_preferences')
+                .upsert(
+                  { user_id: uid!, dismissed_notification_ids: nextDismissed },
+                  { onConflict: 'user_id' }
+                );
+              assertSupabaseSuccess(prefRes, 'Failed to save dismissed notification preference', 'common.saveFailed');
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.deleteFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
+          }
         }
-      }
-      if (shouldPersistDismiss) {
-        supabase
-          .from('worker_preferences')
-          .upsert(
-            { user_id: uid, dismissed_notification_ids: nextDismissed },
-            { onConflict: 'user_id' }
-          )
-          .then(() => undefined);
-      }
-    }
-  }, [notifyNetworkFailure]);
+
+        setState((prev) => ({
+          ...prev,
+          dismissedNotificationIds: prev.dismissedNotificationIds.includes(id)
+            ? prev.dismissedNotificationIds
+            : [...prev.dismissedNotificationIds, id],
+          notifications: prev.notifications.filter((n) => n.id !== id),
+        }));
+      });
+    },
+    [notifyMutationError]
+  );
 
   const requestPushPermission = useCallback(async (): Promise<{
     granted: boolean;
@@ -2233,11 +2536,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
 
-        if (isSupabaseConfigured && supabase && isUuid(state.user?.id)) {
-          supabase
-            .from('notifications')
-            .insert({
-              user_id: state.user.id,
+        if (supabase && canMutateSupabaseForUser(state.user?.id, isSupabaseConfigured)) {
+          Promise.resolve(
+            supabase.from('notifications').insert({
+              user_id: state.user!.id,
               title: item.title,
               title_bn: item.title_bn,
               message: item.message,
@@ -2246,7 +2548,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               is_read: false,
               is_global: false,
             })
-            .then(() => undefined);
+          )
+            .then(({ error }) => {
+              if (error) {
+                console.warn('Scheduled notification insert failed:', error.message);
+              }
+            })
+            .catch((err) => {
+              console.warn('Scheduled notification insert threw:', err instanceof Error ? err.message : String(err));
+            });
         }
       }
     };
@@ -2283,62 +2593,166 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       overtimeBreakDuration?: number;
       replaceHolidayConflictWorkDate?: string | null;
     }) => {
-      const userId = state.user?.id ?? state.profile.id;
-      const hourlyRate = calculateHourlyOtRate(
-        activeGrade.basic_wage,
-        state.profile.custom_ot_rate,
-        state.profile.dearness_allowance ?? 0
-      );
-      const effectiveHours =
-        params.status === 'absent'
-          ? 0
-          : Math.min(16, Math.max(0, Number.isFinite(params.otHours) ? params.otHours : 0));
-      const clampedBreakDuration = Math.min(
-        360,
-        Math.max(0, Math.round(params.overtimeBreakDuration ?? 0))
-      );
-      const effectiveSnack = params.status === 'absent' ? false : params.snackBill;
-      const effectiveNight = params.status === 'absent' ? false : params.nightBill;
-      const otCalc = calculateDailyOtAmount({
-        hours: effectiveHours,
-        hourlyOtRate: hourlyRate,
-        snackBill: effectiveSnack,
-        nightBill: effectiveNight,
-        snackAmount: state.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
-        nightAmount: state.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
-      });
+      await mutationGuardRef.current.runExclusive(`daylog:${params.date}`, async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const opEpoch = authEpochRef.current;
+        const hourlyRate = calculateHourlyOtRate(
+          activeGrade.basic_wage,
+          curState.profile.custom_ot_rate,
+          curState.profile.dearness_allowance ?? 0
+        );
+        const effectiveHours =
+          params.status === 'absent'
+            ? 0
+            : Math.min(16, Math.max(0, Number.isFinite(params.otHours) ? params.otHours : 0));
+        const clampedBreakDuration = Math.min(
+          360,
+          Math.max(0, Math.round(params.overtimeBreakDuration ?? 0))
+        );
+        const effectiveSnack = params.status === 'absent' ? false : params.snackBill;
+        const effectiveNight = params.status === 'absent' ? false : params.nightBill;
+        const otCalc = calculateDailyOtAmount({
+          hours: effectiveHours,
+          hourlyOtRate: hourlyRate,
+          snackBill: effectiveSnack,
+          nightBill: effectiveNight,
+          snackAmount: curState.profile.snack_bill_rate ?? DEFAULT_SNACK_BILL_BDT,
+          nightAmount: curState.profile.night_bill_rate ?? DEFAULT_NIGHT_BILL_BDT,
+        });
 
-      const resolvedDutyType: AttendanceDutyType =
-        params.dutyType ?? (params.status === 'holiday_duty' ? 'holiday_duty' : 'normal');
-      const cleanAltHoliday =
-        resolvedDutyType === 'general_duty' && params.alternativeHolidayDate
-          ? params.alternativeHolidayDate.trim()
+        const resolvedDutyType: AttendanceDutyType =
+          params.dutyType ?? (params.status === 'holiday_duty' ? 'holiday_duty' : 'normal');
+        const cleanAltHoliday =
+          resolvedDutyType === 'general_duty' && params.alternativeHolidayDate
+            ? params.alternativeHolidayDate.trim()
+            : null;
+        const cleanHolidayReason =
+          resolvedDutyType === 'general_duty' ? (params.holidayReason ?? '').trim() : '';
+        const resolvedNote = params.note.trim();
+        const resolvedAltStatus = cleanAltHoliday
+          ? resolveAlternativeHolidayStatus(cleanAltHoliday, getTodayIsoDate())
           : null;
-      const cleanHolidayReason =
-        resolvedDutyType === 'general_duty' ? (params.holidayReason ?? '').trim() : '';
-      const resolvedNote = params.note.trim();
-      const resolvedAltStatus = cleanAltHoliday
-        ? resolveAlternativeHolidayStatus(cleanAltHoliday, getTodayIsoDate())
-        : null;
-      const resolvedOtDutyType: OvertimeDutyType =
-        params.overtimeDutyType ??
-        (resolvedDutyType === 'general_duty' ? 'general_duty_ot' : 'regular_ot');
+        const resolvedOtDutyType: OvertimeDutyType =
+          params.overtimeDutyType ??
+          (resolvedDutyType === 'general_duty' ? 'general_duty_ot' : 'regular_ot');
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        try {
-          if (params.replaceHolidayConflictWorkDate) {
-            await supabase
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            if (params.replaceHolidayConflictWorkDate) {
+              const conflictRes = await supabase
+                .from('attendance')
+                .update({
+                  alternative_holiday_date: null,
+                  duty_type: 'normal',
+                  holiday_reason: '',
+                })
+                .eq('user_id', userId)
+                .eq('date', params.replaceHolidayConflictWorkDate);
+              assertSupabaseSuccess(conflictRes, 'Failed to clear conflicting holiday assignment', 'common.saveFailed');
+            }
+
+            const fullAttPayload = {
+              user_id: userId,
+              date: params.date,
+              status: params.status,
+              note: resolvedNote,
+              is_holiday_adjustment: params.isHolidayAdjustment,
+              duty_type: resolvedDutyType,
+              alternative_holiday_date: cleanAltHoliday,
+              holiday_reason: cleanHolidayReason,
+            };
+
+            const attRes = await supabase
               .from('attendance')
-              .update({
-                alternative_holiday_date: null,
-                duty_type: 'normal',
-                holiday_reason: '',
-              })
-              .eq('user_id', userId)
-              .eq('date', params.replaceHolidayConflictWorkDate);
-          }
+              .upsert(fullAttPayload, { onConflict: 'user_id,date' });
+            if (attRes.error) {
+              if (isSchemaColumnFallbackError(attRes.error)) {
+                const fallbackAttRes = await supabase.from('attendance').upsert(
+                  {
+                    user_id: userId,
+                    date: params.date,
+                    status: params.status,
+                    note: resolvedNote,
+                    is_holiday_adjustment: params.isHolidayAdjustment,
+                  },
+                  { onConflict: 'user_id,date' }
+                );
+                assertSupabaseSuccess(fallbackAttRes, 'Failed to save attendance', 'common.saveFailed');
+              } else {
+                assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
+              }
+            }
 
-          const fullAttPayload = {
+            if (effectiveHours > 0 || effectiveSnack || effectiveNight) {
+              const fullOtPayload = {
+                user_id: userId,
+                date: params.date,
+                hours: effectiveHours,
+                snack_bill: effectiveSnack,
+                night_bill: effectiveNight,
+                calculated_amount: otCalc.total,
+                duty_type: resolvedOtDutyType,
+                overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                overtime_start_time: params.overtimeStartTime ?? null,
+                overtime_end_time: params.overtimeEndTime ?? null,
+                overtime_break_duration: clampedBreakDuration,
+              };
+              const otRes = await supabase
+                .from('overtime')
+                .upsert(fullOtPayload, { onConflict: 'user_id,date' });
+              if (otRes.error) {
+                if (isSchemaColumnFallbackError(otRes.error)) {
+                  const fallbackOtRes = await supabase.from('overtime').upsert(
+                    {
+                      user_id: userId,
+                      date: params.date,
+                      hours: effectiveHours,
+                      snack_bill: effectiveSnack,
+                      night_bill: effectiveNight,
+                      calculated_amount: otCalc.total,
+                    },
+                    { onConflict: 'user_id,date' }
+                  );
+                  assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                } else {
+                  assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                }
+              }
+            } else {
+              const delOtRes = await supabase
+                .from('overtime')
+                .delete()
+                .eq('user_id', userId)
+                .eq('date', params.date);
+              assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
+          }
+        }
+
+        setState((prev) => {
+          const cleanedAttendance = params.replaceHolidayConflictWorkDate
+            ? prev.attendance.map((a) =>
+                a.date === params.replaceHolidayConflictWorkDate
+                  ? {
+                      ...a,
+                      duty_type: 'normal' as AttendanceDutyType,
+                      alternative_holiday_date: null,
+                      holiday_reason: '',
+                      alternative_holiday_status: null,
+                    }
+                  : a
+              )
+            : prev.attendance;
+
+          const existingAttIdx = cleanedAttendance.findIndex((a) => a.date === params.date);
+          const attRecord: AttendanceRecord = {
+            id: existingAttIdx >= 0 ? cleanedAttendance[existingAttIdx].id : `att-${Date.now()}`,
             user_id: userId,
             date: params.date,
             status: params.status,
@@ -2347,26 +2761,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             duty_type: resolvedDutyType,
             alternative_holiday_date: cleanAltHoliday,
             holiday_reason: cleanHolidayReason,
+            alternative_holiday_status: resolvedAltStatus,
           };
+          const nextAttendance =
+            existingAttIdx >= 0
+              ? cleanedAttendance.map((a, idx) => (idx === existingAttIdx ? attRecord : a))
+              : [attRecord, ...cleanedAttendance];
 
-          const { error: attErr } = await supabase
-            .from('attendance')
-            .upsert(fullAttPayload, { onConflict: 'user_id,date' });
-          if (attErr && /column|schema cache/i.test(attErr.message)) {
-            await supabase.from('attendance').upsert(
-              {
-                user_id: userId,
-                date: params.date,
-                status: params.status,
-                note: resolvedNote,
-                is_holiday_adjustment: params.isHolidayAdjustment,
-              },
-              { onConflict: 'user_id,date' }
-            );
-          }
-
+          const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+          let nextOvertime = prev.overtime;
           if (effectiveHours > 0 || effectiveSnack || effectiveNight) {
-            const fullOtPayload = {
+            const otRecord: OvertimeRecord = {
+              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
               user_id: userId,
               date: params.date,
               hours: effectiveHours,
@@ -2379,105 +2785,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               overtime_end_time: params.overtimeEndTime ?? null,
               overtime_break_duration: clampedBreakDuration,
             };
-            const { error: otErr } = await supabase
-              .from('overtime')
-              .upsert(fullOtPayload, { onConflict: 'user_id,date' });
-            if (otErr && /column|schema cache/i.test(otErr.message)) {
-              await supabase.from('overtime').upsert(
-                {
-                  user_id: userId,
-                  date: params.date,
-                  hours: effectiveHours,
-                  snack_bill: effectiveSnack,
-                  night_bill: effectiveNight,
-                  calculated_amount: otCalc.total,
-                },
-                { onConflict: 'user_id,date' }
-              );
-            }
-          } else {
-            await supabase.from('overtime').delete().eq('user_id', userId).eq('date', params.date);
+            nextOvertime =
+              existingOtIdx >= 0
+                ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
+                : [otRecord, ...prev.overtime];
+          } else if (existingOtIdx >= 0) {
+            nextOvertime = prev.overtime.filter((_, idx) => idx !== existingOtIdx);
           }
-        } catch {
-          notifyNetworkFailure();
-        }
-      }
 
-      setState((prev) => {
-        const cleanedAttendance = params.replaceHolidayConflictWorkDate
-          ? prev.attendance.map((a) =>
-              a.date === params.replaceHolidayConflictWorkDate
-                ? {
-                    ...a,
-                    duty_type: 'normal' as AttendanceDutyType,
-                    alternative_holiday_date: null,
-                    holiday_reason: '',
-                    alternative_holiday_status: null,
-                  }
-                : a
-            )
-          : prev.attendance;
-
-        const existingAttIdx = cleanedAttendance.findIndex((a) => a.date === params.date);
-        const attRecord: AttendanceRecord = {
-          id: existingAttIdx >= 0 ? cleanedAttendance[existingAttIdx].id : `att-${Date.now()}`,
-          user_id: userId,
-          date: params.date,
-          status: params.status,
-          note: resolvedNote,
-          is_holiday_adjustment: params.isHolidayAdjustment,
-          duty_type: resolvedDutyType,
-          alternative_holiday_date: cleanAltHoliday,
-          holiday_reason: cleanHolidayReason,
-          alternative_holiday_status: resolvedAltStatus,
-        };
-        const nextAttendance =
-          existingAttIdx >= 0
-            ? cleanedAttendance.map((a, idx) => (idx === existingAttIdx ? attRecord : a))
-            : [attRecord, ...cleanedAttendance];
-
-        const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
-        let nextOvertime = prev.overtime;
-        if (effectiveHours > 0 || effectiveSnack || effectiveNight) {
-          const otRecord: OvertimeRecord = {
-            id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
-            user_id: userId,
-            date: params.date,
-            hours: effectiveHours,
-            snack_bill: effectiveSnack,
-            night_bill: effectiveNight,
-            calculated_amount: otCalc.total,
-            duty_type: resolvedOtDutyType,
-            overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
-            overtime_start_time: params.overtimeStartTime ?? null,
-            overtime_end_time: params.overtimeEndTime ?? null,
-            overtime_break_duration: clampedBreakDuration,
+          return {
+            ...prev,
+            attendance: nextAttendance,
+            overtime: nextOvertime,
           };
-          nextOvertime =
-            existingOtIdx >= 0
-              ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
-              : [otRecord, ...prev.overtime];
-        } else if (existingOtIdx >= 0) {
-          nextOvertime = prev.overtime.filter((_, idx) => idx !== existingOtIdx);
-        }
-
-        return {
-          ...prev,
-          attendance: nextAttendance,
-          overtime: nextOvertime,
-        };
+        });
       });
     },
-    [
-      activeGrade.basic_wage,
-      notifyNetworkFailure,
-      state.profile.custom_ot_rate,
-      state.profile.dearness_allowance,
-      state.profile.id,
-      state.profile.night_bill_rate,
-      state.profile.snack_bill_rate,
-      state.user?.id,
-    ]
+    [activeGrade.basic_wage, notifyMutationError]
   );
 
   const completedHolidayAdjustments = useMemo(
@@ -2488,25 +2812,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setHolidayCompensationTarget = useCallback(
     (target: number) => {
       const safeTarget = Math.max(0, Math.min(30, Math.round(Number(target) || 0)));
-      const userId = state.user?.id ?? state.profile.id;
+      const cur = stateRef.current;
+      const prevTarget = cur.holidayCompensationTarget;
+      const userId = cur.user?.id ?? cur.profile.id;
+
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+        void executeOptimisticWithRollback({
+          getEpoch: () => authEpochRef.current,
+          applyOptimistic: () => {
+            setState((prev) => ({
+              ...prev,
+              holidayCompensationTarget: safeTarget,
+            }));
+          },
+          rollback: () => {
+            setState((prev) => ({
+              ...prev,
+              holidayCompensationTarget: prevTarget,
+            }));
+          },
+          remoteWrite: async () => {
+            const res = await supabase!
+              .from('worker_preferences')
+              .upsert(
+                {
+                  user_id: userId,
+                  holiday_compensation_target: safeTarget,
+                },
+                { onConflict: 'user_id' }
+              );
+            return res;
+          },
+          onError: (err) => {
+            notifyMutationError(err, 'common.saveFailed');
+          },
+          fallbackMessage: 'Failed to save holiday compensation target',
+          fallbackI18nKey: 'common.saveFailed',
+        });
+        return;
+      }
+
       setState((prev) => ({
         ...prev,
         holidayCompensationTarget: safeTarget,
       }));
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        supabase
-          .from('worker_preferences')
-          .upsert(
-            {
-              user_id: userId,
-              holiday_compensation_target: safeTarget,
-            },
-            { onConflict: 'user_id' }
-          )
-          .then(() => undefined);
-      }
     },
-    [state.profile.id, state.user?.id]
+    [notifyMutationError]
   );
 
   const submitLeaveRequest = useCallback(
@@ -2522,6 +2873,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       leaveYear?: number;
     }): Promise<LeaveRequest> => {
       const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       const targetStatus: LeaveStatus = params.status ?? 'pending';
       const dayPortion: LeaveDayPortion = params.dayPortion ?? 'full_day';
@@ -2536,7 +2888,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const initialHistory = [{ status: targetStatus, changed_at: nowIso }];
       let resolvedId = `lv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
         const payload = {
           user_id: userId,
           leave_type: params.leaveType,
@@ -2551,15 +2903,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           supporting_doc_ref: cleanDocRef,
           status_history: initialHistory,
         };
-        const { data, error } = await supabase
+        const res = await supabase
           .from('leaves')
           .insert(payload)
           .select('id')
           .single();
 
-        if (error) {
-          throw new Error(error.message || 'Failed to save leave record');
-        }
+        const data = assertSupabaseSuccess(res, 'Failed to save leave record', 'common.saveFailed');
         if (data && typeof data.id === 'string') {
           resolvedId = data.id;
         }
@@ -2582,10 +2932,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         created_at: nowIso,
         updated_at: nowIso,
       };
-      setState((prev) => ({
-        ...prev,
-        leaves: [newLeave, ...prev.leaves],
-      }));
+      if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
+        setState((prev) => ({
+          ...prev,
+          leaves: [newLeave, ...prev.leaves],
+        }));
+      }
       return newLeave;
     },
     []
@@ -2607,6 +2959,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     ): Promise<void> => {
       const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const opEpoch = authEpochRef.current;
       const existing = stateRef.current.leaves.find((l) => l.id === leaveId);
       if (!existing) throw new Error('Leave record not found');
 
@@ -2647,7 +3000,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             })
           : baseNext;
 
-      if (isSupabaseConfigured && supabase && isUuid(leaveId)) {
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(leaveId)) {
         const dbPatch = {
           leave_type: updated.leave_type,
           start_date: updated.start_date,
@@ -2663,12 +3016,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cancelled_at: updated.cancelled_at ?? null,
           cancelled_reason: updated.cancelled_reason ?? '',
         };
-        let query = supabase.from('leaves').update(dbPatch).eq('id', leaveId);
-        if (isUuid(userId)) query = query.eq('user_id', userId);
-        const { error } = await query;
-        if (error) {
-          throw new Error(error.message || 'Failed to update leave record');
-        }
+        const res = await supabase
+          .from('leaves')
+          .update(dbPatch)
+          .eq('id', leaveId)
+          .eq('user_id', userId);
+        assertSupabaseSuccess(res, 'Failed to update leave record', 'common.saveFailed');
+        if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
       }
 
       setState((prev) => ({
@@ -2690,15 +3044,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Explicit permanent hard delete
   const deleteLeaveRecord = useCallback(async (leaveId: string): Promise<void> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
-    if (isSupabaseConfigured && supabase && isUuid(leaveId)) {
-      let query = supabase.from('leaves').delete().eq('id', leaveId);
-      if (isUuid(userId)) {
-        query = query.eq('user_id', userId);
-      }
-      const { error } = await query;
-      if (error) {
-        throw new Error(error.message || 'Failed to delete leave record');
-      }
+    const opEpoch = authEpochRef.current;
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(leaveId)) {
+      const res = await supabase
+        .from('leaves')
+        .delete()
+        .eq('id', leaveId)
+        .eq('user_id', userId);
+      assertSupabaseSuccess(res, 'Failed to delete leave record', 'common.deleteFailed');
+      if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
     }
     setState((prev) => ({
       ...prev,
@@ -2716,6 +3070,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const upsertHolidayEvent = useCallback(
     async (event: Omit<HolidayEvent, 'id' | 'user_id'> & { id?: string }): Promise<HolidayEvent> => {
       const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       const isEditing = Boolean(event.id);
       let resolvedId = event.id ?? `hol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2734,21 +3089,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         status: event.status,
       };
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
         if (isEditing && isUuid(resolvedId)) {
-          const { error } = await supabase
+          const res = await supabase
             .from('holiday_events')
             .update(rowPayload)
             .eq('id', resolvedId)
             .eq('user_id', userId);
-          if (error) throw new Error(error.message || 'Failed to update holiday event');
+          assertSupabaseSuccess(res, 'Failed to update holiday event', 'common.saveFailed');
         } else {
-          const { data, error } = await supabase
+          const res = await supabase
             .from('holiday_events')
             .insert(rowPayload)
             .select('id')
             .single();
-          if (error) throw new Error(error.message || 'Failed to create holiday event');
+          const data = assertSupabaseSuccess(res, 'Failed to create holiday event', 'common.saveFailed');
           if (data && typeof data.id === 'string') resolvedId = data.id;
         }
       }
@@ -2760,16 +3115,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         created_at: event.created_at ?? nowIso,
       };
 
-      setState((prev) => {
-        const exists = prev.holidayEvents.some((h) => h.id === saved.id);
-        const nextList = exists
-          ? prev.holidayEvents.map((h) => (h.id === saved.id ? saved : h))
-          : [...prev.holidayEvents, saved];
-        return {
-          ...prev,
-          holidayEvents: nextList.sort((a, b) => a.date.localeCompare(b.date)),
-        };
-      });
+      if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
+        setState((prev) => {
+          const exists = prev.holidayEvents.some((h) => h.id === saved.id);
+          const nextList = exists
+            ? prev.holidayEvents.map((h) => (h.id === saved.id ? saved : h))
+            : [...prev.holidayEvents, saved];
+          return {
+            ...prev,
+            holidayEvents: nextList.sort((a, b) => a.date.localeCompare(b.date)),
+          };
+        });
+      }
       return saved;
     },
     []
@@ -2777,11 +3134,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteHolidayEvent = useCallback(async (eventId: string): Promise<void> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
-    if (isSupabaseConfigured && supabase && isUuid(eventId)) {
-      let query = supabase.from('holiday_events').delete().eq('id', eventId);
-      if (isUuid(userId)) query = query.eq('user_id', userId);
-      const { error } = await query;
-      if (error) throw new Error(error.message || 'Failed to delete holiday event');
+    const opEpoch = authEpochRef.current;
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(eventId)) {
+      const res = await supabase
+        .from('holiday_events')
+        .delete()
+        .eq('id', eventId)
+        .eq('user_id', userId);
+      assertSupabaseSuccess(res, 'Failed to delete holiday event', 'common.deleteFailed');
+      if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
     }
     setState((prev) => ({
       ...prev,
@@ -2791,6 +3152,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const saveLeaveRule = useCallback(async (rule: LeaveCategoryRule): Promise<LeaveCategoryRule> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const opEpoch = authEpochRef.current;
     const nowIso = new Date().toISOString();
     const saved: LeaveCategoryRule = {
       ...rule,
@@ -2798,8 +3160,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updated_at: nowIso,
     };
 
-    if (isSupabaseConfigured && supabase && isUuid(userId)) {
-      const { error } = await supabase.from('leave_category_rules').upsert(
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+      const res = await supabase.from('leave_category_rules').upsert(
         {
           id: saved.id,
           user_id: userId,
@@ -2829,30 +3191,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
         { onConflict: 'user_id,id' }
       );
-      if (error) throw new Error(error.message || 'Failed to save leave rule');
+      assertSupabaseSuccess(res, 'Failed to save leave rule', 'common.saveFailed');
     }
 
-    setState((prev) => {
-      const exists = prev.leaveRules.some((r) => r.id === saved.id);
-      return {
-        ...prev,
-        leaveRules: exists
-          ? prev.leaveRules.map((r) => (r.id === saved.id ? saved : r))
-          : [...prev.leaveRules, saved],
-      };
-    });
+    if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
+      setState((prev) => {
+        const exists = prev.leaveRules.some((r) => r.id === saved.id);
+        return {
+          ...prev,
+          leaveRules: exists
+            ? prev.leaveRules.map((r) => (r.id === saved.id ? saved : r))
+            : [...prev.leaveRules, saved],
+        };
+      });
+    }
     return saved;
   }, []);
 
   const deleteLeaveRule = useCallback(async (ruleId: string): Promise<void> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
-    if (isSupabaseConfigured && supabase && isUuid(userId)) {
-      const { error } = await supabase
+    const opEpoch = authEpochRef.current;
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+      const res = await supabase
         .from('leave_category_rules')
         .delete()
         .eq('id', ruleId)
         .eq('user_id', userId);
-      if (error) throw new Error(error.message || 'Failed to delete leave rule');
+      assertSupabaseSuccess(res, 'Failed to delete leave rule', 'common.deleteFailed');
+      if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
     }
     setState((prev) => ({
       ...prev,
@@ -2865,6 +3231,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       adjustment: Omit<LeaveBalanceAdjustment, 'id' | 'user_id'>
     ): Promise<LeaveBalanceAdjustment> => {
       const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       let resolvedId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -2879,13 +3246,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         effective_date: adjustment.effective_date,
       };
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        const { data, error } = await supabase
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+        const res = await supabase
           .from('leave_balance_adjustments')
           .insert(payload)
           .select('id')
           .single();
-        if (error) throw new Error(error.message || 'Failed to save leave balance adjustment');
+        const data = assertSupabaseSuccess(res, 'Failed to save leave balance adjustment', 'common.saveFailed');
         if (data && typeof data.id === 'string') resolvedId = data.id;
       }
 
@@ -2894,10 +3261,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         id: resolvedId,
         created_at: nowIso,
       };
-      setState((prev) => ({
-        ...prev,
-        leaveAdjustments: [saved, ...prev.leaveAdjustments],
-      }));
+      if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
+        setState((prev) => ({
+          ...prev,
+          leaveAdjustments: [saved, ...prev.leaveAdjustments],
+        }));
+      }
       return saved;
     },
     []
@@ -2905,11 +3274,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteLeaveAdjustment = useCallback(async (adjustmentId: string): Promise<void> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
-    if (isSupabaseConfigured && supabase && isUuid(adjustmentId)) {
-      let query = supabase.from('leave_balance_adjustments').delete().eq('id', adjustmentId);
-      if (isUuid(userId)) query = query.eq('user_id', userId);
-      const { error } = await query;
-      if (error) throw new Error(error.message || 'Failed to delete leave balance adjustment');
+    const opEpoch = authEpochRef.current;
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(adjustmentId)) {
+      const res = await supabase
+        .from('leave_balance_adjustments')
+        .delete()
+        .eq('id', adjustmentId)
+        .eq('user_id', userId);
+      assertSupabaseSuccess(res, 'Failed to delete leave balance adjustment', 'common.deleteFailed');
+      if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
     }
     setState((prev) => ({
       ...prev,
@@ -2919,6 +3292,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateLeavePolicy = useCallback(async (patch: Partial<LeavePolicySettings>): Promise<void> => {
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const opEpoch = authEpochRef.current;
     const nowIso = new Date().toISOString();
     const nextPolicy: LeavePolicySettings = {
       ...stateRef.current.leavePolicy,
@@ -2926,8 +3300,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updated_at: nowIso,
     };
 
-    if (isSupabaseConfigured && supabase && isUuid(userId)) {
-      const { error } = await supabase.from('leave_policy_settings').upsert(
+    if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+      const res = await supabase.from('leave_policy_settings').upsert(
         {
           user_id: userId,
           establishment_type: nextPolicy.establishment_type,
@@ -2941,7 +3315,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
         { onConflict: 'user_id' }
       );
-      if (error) throw new Error(error.message || 'Failed to save leave policy settings');
+      assertSupabaseSuccess(res, 'Failed to save leave policy settings', 'common.saveFailed');
+      if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
     }
 
     setState((prev) => ({
@@ -2952,82 +3327,151 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const savePaySlip = useCallback(
     async (slip: Omit<PaySlip, 'id' | 'user_id'>) => {
-      const userId = state.user?.id ?? state.profile.id;
-      let resolvedId = `ps-${Date.now()}`;
+      await mutationGuardRef.current.runExclusive(`payslip:${slip.month_year}`, async () => {
+        const curState = stateRef.current;
+        const userId = curState.user?.id ?? curState.profile.id;
+        const opEpoch = authEpochRef.current;
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        try {
-          const generatedAt = slip.generated_at ?? new Date().toISOString();
-          const { data } = await supabase
-            .from('pay_slips')
-            .upsert(
+        const lockCheck = canSavePaySlipForMonth(curState.paySlips, slip.month_year);
+        if (!lockCheck.allowed) {
+          const lockedErr = new MutationError(
+            classifySupabaseError(
               {
-                user_id: userId,
-                month_year: slip.month_year,
-                basic_salary: slip.basic_salary,
-                ot_amount: slip.ot_amount,
-                allowances: slip.allowances,
-                festival_bonus: slip.festival_bonus,
-                attendance_bonus: slip.attendance_bonus,
-                target_bonus: slip.target_bonus ?? 0,
-                advance_deduction: slip.advance_deduction ?? 0,
-                other_deduction: slip.other_deduction ?? 0,
-                deductions: slip.deductions,
-                net_salary: slip.net_salary,
-                ot_hours: slip.ot_hours ?? 0,
-                present_days: slip.present_days ?? 26,
-                absent_days: slip.absent_days ?? 0,
-                company_name: slip.company_name ?? '',
-                worker_name: slip.worker_name ?? '',
-                worker_id: slip.worker_id ?? '',
-                grade_name: slip.grade_name ?? '',
-                designation: slip.designation ?? '',
-                join_date: slip.join_date ?? '',
-                locked: slip.locked ?? true,
-                generated_at: generatedAt,
+                code: '42501',
+                message: 'LOCKED_PAYSLIP_IMMUTABLE: Locked payslips cannot be modified or deleted.',
               },
-              { onConflict: 'user_id,month_year' }
+              'Locked payslips cannot be modified or deleted.',
+              'common.lockedPayslipError'
             )
-            .select('id')
-            .single();
-          if (data && typeof data.id === 'string') {
-            resolvedId = data.id;
-          }
-        } catch {
-          notifyNetworkFailure();
+          );
+          notifyMutationError(lockedErr, 'common.lockedPayslipError');
+          throw lockedErr;
         }
-      }
 
-      setState((prev) => {
-        const existingIdx = prev.paySlips.findIndex((p) => p.month_year === slip.month_year);
-        const record: PaySlip = {
-          ...slip,
-          id: existingIdx >= 0 ? prev.paySlips[existingIdx].id : resolvedId,
-          user_id: userId,
-          locked: slip.locked ?? true,
-          generated_at: slip.generated_at ?? new Date().toISOString(),
-        };
-        const nextSlips =
-          existingIdx >= 0
-            ? prev.paySlips.map((p, idx) => (idx === existingIdx ? record : p))
-            : [record, ...prev.paySlips];
-        return {
-          ...prev,
-          paySlips: nextSlips,
-        };
+        let resolvedId = `ps-${Date.now()}`;
+
+        if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          try {
+            const generatedAt = slip.generated_at ?? new Date().toISOString();
+            const res = await supabase
+              .from('pay_slips')
+              .upsert(
+                {
+                  user_id: userId,
+                  month_year: slip.month_year,
+                  basic_salary: slip.basic_salary,
+                  ot_amount: slip.ot_amount,
+                  allowances: slip.allowances,
+                  festival_bonus: slip.festival_bonus,
+                  attendance_bonus: slip.attendance_bonus,
+                  target_bonus: slip.target_bonus ?? 0,
+                  advance_deduction: slip.advance_deduction ?? 0,
+                  other_deduction: slip.other_deduction ?? 0,
+                  deductions: slip.deductions,
+                  net_salary: slip.net_salary,
+                  ot_hours: slip.ot_hours ?? 0,
+                  present_days: slip.present_days ?? 26,
+                  absent_days: slip.absent_days ?? 0,
+                  company_name: slip.company_name ?? '',
+                  worker_name: slip.worker_name ?? '',
+                  worker_id: slip.worker_id ?? '',
+                  grade_name: slip.grade_name ?? '',
+                  designation: slip.designation ?? '',
+                  join_date: slip.join_date ?? '',
+                  locked: slip.locked ?? true,
+                  generated_at: generatedAt,
+                },
+                { onConflict: 'user_id,month_year' }
+              )
+              .select('id')
+              .single();
+            const data = assertSupabaseSuccess(res, 'Failed to save payslip', 'common.saveFailed');
+            if (data && typeof data.id === 'string') {
+              resolvedId = data.id;
+            }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            const classified = notifyMutationError(err, 'common.saveFailed');
+            throw err instanceof MutationError ? err : new MutationError(classified);
+          }
+        }
+
+        setState((prev) => {
+          const existingIdx = prev.paySlips.findIndex((p) => p.month_year === slip.month_year);
+          const record: PaySlip = {
+            ...slip,
+            id: existingIdx >= 0 ? prev.paySlips[existingIdx].id : resolvedId,
+            user_id: userId,
+            locked: slip.locked ?? true,
+            generated_at: slip.generated_at ?? new Date().toISOString(),
+          };
+          const nextSlips =
+            existingIdx >= 0
+              ? prev.paySlips.map((p, idx) => (idx === existingIdx ? record : p))
+              : [record, ...prev.paySlips];
+          return {
+            ...prev,
+            paySlips: nextSlips,
+          };
+        });
       });
     },
-    [notifyNetworkFailure, state.profile.id, state.user?.id]
+    [notifyMutationError]
   );
 
   const setNotificationPrefs = useCallback(
     (patch: Partial<NotificationPreferences>) => {
       const cur = stateRef.current;
       const userId = cur.user?.id ?? cur.profile.id;
+      const prevPrefs = cur.notificationPrefs;
       const nextPrefs = {
-        ...cur.notificationPrefs,
+        ...prevPrefs,
         ...patch,
       };
+
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+        void executeOptimisticWithRollback({
+          getEpoch: () => authEpochRef.current,
+          applyOptimistic: () => {
+            setState((prev) => ({
+              ...prev,
+              notificationPrefs: {
+                ...prev.notificationPrefs,
+                ...patch,
+              },
+            }));
+          },
+          rollback: () => {
+            setState((prev) => ({
+              ...prev,
+              notificationPrefs: prevPrefs,
+            }));
+          },
+          remoteWrite: async () => {
+            const res = await supabase!
+              .from('worker_preferences')
+              .upsert(
+                {
+                  user_id: userId,
+                  push_enabled: nextPrefs.pushEnabled,
+                  daily_log_reminder: nextPrefs.dailyLogReminder,
+                  payday_alert: nextPrefs.paydayAlert,
+                  holiday_comp_alert: nextPrefs.holidayCompAlert,
+                },
+                { onConflict: 'user_id' }
+              );
+            return res;
+          },
+          onError: (err) => {
+            notifyMutationError(err, 'common.saveFailed');
+          },
+          fallbackMessage: 'Failed to save notification preferences',
+          fallbackI18nKey: 'common.saveFailed',
+        });
+        return;
+      }
+
       setState((prev) => ({
         ...prev,
         notificationPrefs: {
@@ -3035,23 +3479,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...patch,
         },
       }));
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
-        supabase
-          .from('worker_preferences')
-          .upsert(
-            {
-              user_id: userId,
-              push_enabled: nextPrefs.pushEnabled,
-              daily_log_reminder: nextPrefs.dailyLogReminder,
-              payday_alert: nextPrefs.paydayAlert,
-              holiday_comp_alert: nextPrefs.holidayCompAlert,
-            },
-            { onConflict: 'user_id' }
-          )
-          .then(() => undefined);
-      }
     },
-    []
+    [notifyMutationError]
   );
 
   const hasAccountPassword = useMemo(() => {

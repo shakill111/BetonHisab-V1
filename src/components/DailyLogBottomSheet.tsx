@@ -27,6 +27,7 @@ import { useApp } from '../context/AppContext';
 import { useOverlayHistory, useOverlayLayer } from '../context/OverlayHistoryContext';
 import { useIsDesktopViewport } from '../hooks/useIsDesktopViewport';
 import { closeAllFloatingOverlays } from '../utils/floatingOverlayBus';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import type { AttendanceStatus, OvertimeEntryMethod } from '../types/rmg';
 import {
   DEFAULT_NIGHT_BILL_BDT,
@@ -263,6 +264,7 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
   const [confirmReplaceHolidayLink, setConfirmReplaceHolidayLink] = useState(false);
   const [confirmRemoveAttendance, setConfirmRemoveAttendance] = useState(false);
   const [showValidationErrors, setShowValidationErrors] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [confirmClearArmed, setConfirmClearArmed] = useState(false);
 
   // Overtime inputs (shared for both Attendance+OT and Friday Overtime-Only)
@@ -792,16 +794,26 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
   };
 
   const handleDeleteDayLog = async () => {
+    if (saving) return;
     if (!confirmClearArmed) {
       setConfirmClearArmed(true);
       return;
     }
-    await deleteDayLog(date);
-    toast.success(t('fridayDuty.clearedToast'));
-    onClose();
+    setSaving(true);
+    try {
+      await deleteDayLog(date);
+      toast.success(t('fridayDuty.clearedToast'));
+      onClose();
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Delete failed', 'common.deleteFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSave = async () => {
+    if (saving) return;
     if (isGeneralDutyMode) {
       setShowValidationErrors(true);
       if (!generalDutyValidation.valid) {
@@ -833,35 +845,43 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
             ? 'end_time'
             : 'hours';
 
-      await upsertAttendanceAndOt({
-        date,
-        status: 'present',
-        dutyType: 'general_duty',
-        alternativeHolidayDate: altHolidayDate.trim(),
-        holidayReason: holidayReason.trim(),
-        note: note.trim(),
-        isHolidayAdjustment: false,
-        otHours: hasOt ? computedOtHours : 0,
-        snackBill: hasOt ? snackBill : false,
-        nightBill: hasOt ? nightBill : false,
-        overtimeDutyType: hasOt ? 'general_duty_ot' : undefined,
-        overtimeEntryMethod: hasOt ? methodToken : undefined,
-        overtimeStartTime: hasOt && inputMethod === 'timeRange' ? startTimeInput : null,
-        overtimeEndTime:
-          hasOt && inputMethod === 'timeRange'
-            ? rangeEndTimeInput
-            : hasOt && inputMethod === 'endTime'
-              ? endTimeInput
-              : null,
-        overtimeBreakDuration:
-          hasOt && inputMethod === 'timeRange'
-            ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
-            : 0,
-        replaceHolidayConflictWorkDate: generalDutyValidation.holidayConflictWith?.date ?? null,
-      });
+      setSaving(true);
+      try {
+        await upsertAttendanceAndOt({
+          date,
+          status: 'present',
+          dutyType: 'general_duty',
+          alternativeHolidayDate: altHolidayDate.trim(),
+          holidayReason: holidayReason.trim(),
+          note: note.trim(),
+          isHolidayAdjustment: false,
+          otHours: hasOt ? computedOtHours : 0,
+          snackBill: hasOt ? snackBill : false,
+          nightBill: hasOt ? nightBill : false,
+          overtimeDutyType: hasOt ? 'general_duty_ot' : undefined,
+          overtimeEntryMethod: hasOt ? methodToken : undefined,
+          overtimeStartTime: hasOt && inputMethod === 'timeRange' ? startTimeInput : null,
+          overtimeEndTime:
+            hasOt && inputMethod === 'timeRange'
+              ? rangeEndTimeInput
+              : hasOt && inputMethod === 'endTime'
+                ? endTimeInput
+                : null,
+          overtimeBreakDuration:
+            hasOt && inputMethod === 'timeRange'
+              ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
+              : 0,
+          replaceHolidayConflictWorkDate: generalDutyValidation.holidayConflictWith?.date ?? null,
+        });
 
-      toast.success(t('dailyLog.savedToast'));
-      onClose();
+        toast.success(t('dailyLog.savedToast'));
+        onClose();
+      } catch (err) {
+        const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+        toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+      } finally {
+        setSaving(false);
+      }
       return;
     }
 
@@ -877,24 +897,32 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
 
       const methodToken: OvertimeEntryMethod = inputMethod === 'timeRange' ? 'time_range' : 'hours';
 
-      await upsertOvertimeOnly({
-        date,
-        hours: computedOtHours,
-        snackBill,
-        nightBill,
-        dutyType: 'overtime_duty',
-        overtimeEntryMethod: methodToken,
-        overtimeStartTime: inputMethod === 'timeRange' ? startTimeInput : null,
-        overtimeEndTime: inputMethod === 'timeRange' ? rangeEndTimeInput : null,
-        overtimeBreakDuration:
-          inputMethod === 'timeRange'
-            ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
-            : 0,
-        removeExistingAttendance: true,
-      });
+      setSaving(true);
+      try {
+        await upsertOvertimeOnly({
+          date,
+          hours: computedOtHours,
+          snackBill,
+          nightBill,
+          dutyType: 'overtime_duty',
+          overtimeEntryMethod: methodToken,
+          overtimeStartTime: inputMethod === 'timeRange' ? startTimeInput : null,
+          overtimeEndTime: inputMethod === 'timeRange' ? rangeEndTimeInput : null,
+          overtimeBreakDuration:
+            inputMethod === 'timeRange'
+              ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
+              : 0,
+          removeExistingAttendance: true,
+        });
 
-      toast.success(t('dailyLog.savedToast'));
-      onClose();
+        toast.success(t('dailyLog.savedToast'));
+        onClose();
+      } catch (err) {
+        const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+        toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+      } finally {
+        setSaving(false);
+      }
       return;
     }
 
@@ -905,33 +933,41 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
           ? 'end_time'
           : 'hours';
 
-    await upsertAttendanceAndOt({
-      date,
-      status: activeChoiceMeta.status,
-      note: note.trim(),
-      isHolidayAdjustment: activeChoiceMeta.isHolidayAdjustment,
-      dutyType: 'normal',
-      alternativeHolidayDate: null,
-      holidayReason: '',
-      otHours: isAbsentMode || !hasOt ? 0 : computedOtHours,
-      snackBill: isAbsentMode || !hasOt ? false : snackBill,
-      nightBill: isAbsentMode || !hasOt ? false : nightBill,
-      overtimeDutyType: !isAbsentMode && hasOt ? 'regular_ot' : undefined,
-      overtimeEntryMethod: !isAbsentMode && hasOt ? methodToken : undefined,
-      overtimeStartTime: !isAbsentMode && hasOt && inputMethod === 'timeRange' ? startTimeInput : null,
-      overtimeEndTime:
-        !isAbsentMode && hasOt && inputMethod === 'timeRange'
-          ? rangeEndTimeInput
-          : !isAbsentMode && hasOt && inputMethod === 'endTime'
-            ? endTimeInput
-            : null,
-      overtimeBreakDuration:
-        !isAbsentMode && hasOt && inputMethod === 'timeRange'
-          ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
-          : 0,
-    });
-    toast.success(t('dailyLog.savedToast'));
-    onClose();
+    setSaving(true);
+    try {
+      await upsertAttendanceAndOt({
+        date,
+        status: activeChoiceMeta.status,
+        note: note.trim(),
+        isHolidayAdjustment: activeChoiceMeta.isHolidayAdjustment,
+        dutyType: 'normal',
+        alternativeHolidayDate: null,
+        holidayReason: '',
+        otHours: isAbsentMode || !hasOt ? 0 : computedOtHours,
+        snackBill: isAbsentMode || !hasOt ? false : snackBill,
+        nightBill: isAbsentMode || !hasOt ? false : nightBill,
+        overtimeDutyType: !isAbsentMode && hasOt ? 'regular_ot' : undefined,
+        overtimeEntryMethod: !isAbsentMode && hasOt ? methodToken : undefined,
+        overtimeStartTime: !isAbsentMode && hasOt && inputMethod === 'timeRange' ? startTimeInput : null,
+        overtimeEndTime:
+          !isAbsentMode && hasOt && inputMethod === 'timeRange'
+            ? rangeEndTimeInput
+            : !isAbsentMode && hasOt && inputMethod === 'endTime'
+              ? endTimeInput
+              : null,
+        overtimeBreakDuration:
+          !isAbsentMode && hasOt && inputMethod === 'timeRange'
+            ? Math.min(360, Math.max(0, Math.round(Number(breakMinutesInput) || 0)))
+            : 0,
+      });
+      toast.success(t('dailyLog.savedToast'));
+      onClose();
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const altHolidayStatusPreview = altHolidayDate
@@ -1275,7 +1311,8 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
                         <button
                           type="button"
                           onClick={handleDeleteDayLog}
-                          className={`w-full min-h-[44px] rounded-2xl border px-3.5 py-2.5 text-xs font-extrabold flex items-center justify-center gap-2 active:scale-[0.98] transition-all ${
+                          disabled={saving}
+                          className={`w-full min-h-[44px] rounded-2xl border px-3.5 py-2.5 text-xs font-extrabold flex items-center justify-center gap-2 active:scale-[0.98] transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                             confirmClearArmed
                               ? 'border-[#FF4545] bg-[#FF4545]/15 text-[#DC2626] dark:text-[#FF7B7B]'
                               : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/70 text-[var(--text-muted)] hover:text-[#DC2626] dark:hover:text-[#FF7B7B]'
@@ -1984,7 +2021,8 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
                 <button
                   type="button"
                   onClick={handleSave}
-                  className="w-full min-h-[54px] rounded-2xl liquid-neon-btn text-[15px] font-extrabold"
+                  disabled={saving}
+                  className="w-full min-h-[54px] rounded-2xl liquid-neon-btn text-[15px] font-extrabold disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {t('dailyLog.saveDailyLog')}
                 </button>

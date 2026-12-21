@@ -21,6 +21,7 @@ import { BottomSheet } from '../components/BottomSheet';
 import { InfoHintButton } from '../components/InfoHintButton';
 import { ModernSelect } from '../components/ModernSelect';
 import { useApp } from '../context/AppContext';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import type {
   EstablishmentType,
   HolidayEvent,
@@ -484,6 +485,7 @@ export const LeavesPage: React.FC = () => {
       setWarningNotice(validation.warnings.map((w) => t(`leaves.warn_${w}`)).join(' · '));
     }
 
+    if (busy) return;
     setBusy(true);
     try {
       if (editingLeave) {
@@ -515,46 +517,51 @@ export const LeavesPage: React.FC = () => {
       setSheetOpen(false);
       setEditingLeave(null);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('leaves.saveFailedToast');
-      setError(msg);
-      toast.error(t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      setError(t(classified.i18nKey));
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleStatusChange = async (lv: LeaveRequest, nextStatus: LeaveStatus) => {
-    if (lv.status === nextStatus) return;
+    if (busy || lv.status === nextStatus) return;
     setBusy(true);
     try {
       await updateLeaveStatus(lv.id, nextStatus);
       toast.success(t('leaves.statusUpdatedToast'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleSoftCancel = async (lv: LeaveRequest) => {
+    if (busy) return;
     setBusy(true);
     try {
       await cancelLeaveRequest(lv.id);
       toast.success(t('leaves.cancelledToast'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleHardDeleteLeave = async (lv: LeaveRequest) => {
+    if (busy) return;
     setBusy(true);
     try {
       await deleteLeaveRecord(lv.id);
       toast.success(t('leaves.deletedToast'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Delete failed', 'common.deleteFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
@@ -619,6 +626,7 @@ export const LeavesPage: React.FC = () => {
       return;
     }
 
+    if (busy) return;
     setBusy(true);
     try {
       await upsertHolidayEvent({
@@ -628,27 +636,30 @@ export const LeavesPage: React.FC = () => {
       toast.success(t('leaves.holidaySavedToast'));
       setHolidaySheetOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('leaves.saveFailedToast');
-      setHolidayError(msg);
-      toast.error(t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      setHolidayError(t(classified.i18nKey));
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleDeleteHoliday = async (eventId: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await deleteHolidayEvent(eventId);
       toast.success(t('leaves.holidayDeletedToast'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Delete failed', 'common.deleteFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleSavePolicy = async () => {
+    if (busy) return;
     setBusy(true);
     try {
       await updateLeavePolicy({
@@ -663,7 +674,8 @@ export const LeavesPage: React.FC = () => {
       });
       toast.success(t('leaves.policySavedToast'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
@@ -671,6 +683,7 @@ export const LeavesPage: React.FC = () => {
 
   const handleAddAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setAdjError('');
     const daysNum = Number(adjDays);
     if (!Number.isFinite(daysNum) || daysNum === 0) {
@@ -697,9 +710,9 @@ export const LeavesPage: React.FC = () => {
       setAdjDays('0');
       setAdjSheetOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('leaves.saveFailedToast');
-      setAdjError(msg);
-      toast.error(t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      setAdjError(t(classified.i18nKey));
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
@@ -783,15 +796,16 @@ export const LeavesPage: React.FC = () => {
       verification_note_bn: existing?.verification_note_bn ?? '',
     };
 
+    if (busy) return;
     setBusy(true);
     try {
       await saveLeaveRule(rule);
       toast.success(t('leaves.ruleSavedToast'));
       setRuleSheetOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('leaves.saveFailedToast');
-      setRuleError(msg);
-      toast.error(t('leaves.saveFailedToast'));
+      const classified = classifySupabaseError(err, 'Save failed', 'leaves.saveFailedToast');
+      setRuleError(t(classified.i18nKey));
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setBusy(false);
     }
@@ -1614,16 +1628,22 @@ export const LeavesPage: React.FC = () => {
                       {isUserCustom && (
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={async () => {
+                            if (busy) return;
+                            setBusy(true);
                             try {
                               await deleteLeaveRule(r.id);
                               toast.success(t('leaves.deletedToast'));
                             } catch (err) {
-                              toast.error(err instanceof Error ? err.message : t('leaves.saveFailedToast'));
+                              const classified = classifySupabaseError(err, 'Delete failed', 'common.deleteFailed');
+                              toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+                            } finally {
+                              setBusy(false);
                             }
                           }}
                           aria-label={t('leaves.deleteLeave')}
-                          className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[#FF4545]"
+                          className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[#FF4545] disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

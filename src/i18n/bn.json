@@ -975,7 +975,13 @@
     "checkingSession": "নিরাপদ সেশন যাচাই করা হচ্ছে...",
     "installIosTitle": "আইফোনে BetonHisab ইনস্টল করুন",
     "installIosStep1": "১. সাফারি ব্রাউজারের Share বাটনে ট্যাপ করুন।",
-    "installIosStep2": "২. নিচে স্ক্রল করে Add to Home Screen চাপুন।"
+    "installIosStep2": "২. নিচে স্ক্রল করে Add to Home Screen চাপুন।",
+    "saveFailed": "ডাটাবেসে পরিবর্তন সংরক্ষণ করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+    "deleteFailed": "ডাটাবেস থেকে তথ্যটি মুছে ফেলা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+    "permissionDenied": "এই কাজটি করার অনুমতি আপনার নেই।",
+    "duplicateOrConflict": "এই তথ্যটি আগের একটি রেকর্ডের সাথে সাংঘর্ষিক। রিফ্রেশ করে আবার চেষ্টা করুন।",
+    "validationFailed": "প্রদত্ত তথ্যটি যাচাই করে আবার চেষ্টা করুন।",
+    "lockedPayslipError": "এই পে-স্লিপটি লক করা আছে; এটি পরিবর্তন বা মুছে ফেলা যাবে না।"
   },
   "pwa": {
     "installPromptTitle": "BetonHisab অ্যাপ ইনস্টল করুন",

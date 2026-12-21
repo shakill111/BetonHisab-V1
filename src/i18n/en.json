@@ -975,7 +975,13 @@
     "checkingSession": "Verifying secure session...",
     "installIosTitle": "Install BetonHisab on iPhone",
     "installIosStep1": "1. Tap the Share button in Safari.",
-    "installIosStep2": "2. Scroll down and tap Add to Home Screen."
+    "installIosStep2": "2. Scroll down and tap Add to Home Screen.",
+    "saveFailed": "Could not save changes to the database. Please try again.",
+    "deleteFailed": "Could not delete the record from the database. Please try again.",
+    "permissionDenied": "You do not have permission to perform this action.",
+    "duplicateOrConflict": "This record conflicts with an existing entry. Please refresh and try again.",
+    "validationFailed": "Please check your entered information and try again.",
+    "lockedPayslipError": "This payslip is locked and cannot be modified or deleted."
   },
   "pwa": {
     "installPromptTitle": "Install BetonHisab",

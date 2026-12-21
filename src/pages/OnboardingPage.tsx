@@ -33,6 +33,7 @@ import {
   getTodayIsoDate,
 } from '../utils/dateHelpers';
 import { getWageGradeRankTheme } from '../utils/wageGradeRank';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 
 export const OnboardingPage: React.FC = () => {
   const { t } = useTranslation();
@@ -255,20 +256,30 @@ export const OnboardingPage: React.FC = () => {
   const handleAddCustomFactory = async (factoryName: string) => {
     const clean = factoryName.trim();
     if (!clean) return;
-    const created = await addCustomCompany({ name: clean, branch: '' });
-    setSelectedCompanyId(created.id);
-    setBranch(created.branches[0] ?? '');
-    toast.success(t('profile.customAddedToast', { name: created.name }));
+    try {
+      const created = await addCustomCompany({ name: clean, branch: '' });
+      setSelectedCompanyId(created.id);
+      setBranch(created.branches[0] ?? '');
+      toast.success(t('profile.customAddedToast', { name: created.name }));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    }
   };
 
   const handleAddCustomBranch = async (branchName: string) => {
     const clean = branchName.trim();
     if (!clean) return;
-    if (selectedCompanyId) {
-      await addCompanyBranch(selectedCompanyId, clean);
+    try {
+      if (selectedCompanyId) {
+        await addCompanyBranch(selectedCompanyId, clean);
+      }
+      setBranch(clean);
+      toast.success(t('profile.customAddedToast', { name: clean }));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     }
-    setBranch(clean);
-    toast.success(t('profile.customAddedToast', { name: clean }));
   };
 
   const handleAddCustomGrade = (gradeLabel: string) => {
@@ -415,8 +426,8 @@ export const OnboardingPage: React.FC = () => {
       toast.success(t('onboarding.skippedToast'));
       navigate('/', { replace: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('common.networkError');
-      toast.error(msg);
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setSubmitting(false);
     }
@@ -461,8 +472,8 @@ export const OnboardingPage: React.FC = () => {
       toast.success(t('onboarding.savedToast'));
       navigate('/', { replace: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('common.networkError');
-      toast.error(msg);
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setSubmitting(false);
     }

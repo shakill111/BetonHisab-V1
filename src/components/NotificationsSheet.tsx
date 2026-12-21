@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bell,
@@ -16,6 +16,7 @@ import { useIsDesktopViewport } from '../hooks/useIsDesktopViewport';
 import type { NotificationType } from '../types/rmg';
 import { formatDateLocalized } from '../utils/dateHelpers';
 import { getNotificationLocalizedText } from '../utils/notificationEngine';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import { BottomSheet } from './BottomSheet';
 
 interface NotificationsSheetProps {
@@ -97,9 +98,24 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
     };
   }, [isOpen, unreadCount, markAllNotificationsRead]);
 
+  const [dismissingIds, setDismissingIds] = useState<Set<string>>(() => new Set());
+
   const handleDismiss = async (id: string) => {
-    await dismissNotification(id);
-    toast.success(t('dashboard.notificationDismissedToast'), { id: `dismiss-${id}` });
+    if (dismissingIds.has(id)) return;
+    setDismissingIds((prev) => new Set(prev).add(id));
+    try {
+      await dismissNotification(id);
+      toast.success(t('dashboard.notificationDismissedToast'), { id: `dismiss-${id}` });
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Delete failed', 'common.deleteFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
+    } finally {
+      setDismissingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
   };
 
   return (
@@ -202,12 +218,13 @@ export const NotificationsSheet: React.FC<NotificationsSheetProps> = ({
 
                           <button
                             type="button"
+                            disabled={dismissingIds.has(item.id)}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleDismiss(item.id);
                             }}
                             aria-label={`${t('dashboard.dismissNotification')}: ${title}`}
-                            className="flex h-8 w-8 -mr-1 -mt-1 shrink-0 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-95 transition-transform"
+                            className="flex h-8 w-8 -mr-1 -mt-1 shrink-0 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-95 transition-transform disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <X className="w-4 h-4" aria-hidden="true" />
                           </button>

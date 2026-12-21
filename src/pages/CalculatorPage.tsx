@@ -26,6 +26,7 @@ import {
   isCustomGradeId,
 } from '../data/rmgReference';
 import type { AttendanceStatus } from '../types/rmg';
+import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import {
   DEFAULT_NIGHT_BILL_BDT,
   DEFAULT_SNACK_BILL_BDT,
@@ -298,6 +299,7 @@ export const CalculatorPage: React.FC = () => {
   ]);
 
   const handleSaveToday = async () => {
+    if (savingToday) return;
     setSavingToday(true);
     try {
       await upsertAttendanceAndOt({
@@ -313,6 +315,9 @@ export const CalculatorPage: React.FC = () => {
         overtimeEntryMethod: dailySummary.hours > 0 ? 'hours' : undefined,
       });
       toast.success(t('calculator.savedTodayToast'));
+    } catch (err) {
+      const classified = classifySupabaseError(err, 'Save failed', 'common.saveFailed');
+      toast.error(t(classified.i18nKey), { id: `mutation-error-${classified.kind}` });
     } finally {
       setSavingToday(false);
     }
