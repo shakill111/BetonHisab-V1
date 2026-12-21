@@ -73,6 +73,7 @@ import {
   parseProfileMeta,
 } from '../utils/profileHydrationHelpers';
 import {
+  type DemoTransitionController,
   type PersistedAppState,
   APP_STATE_STORAGE_KEY,
   DEMO_WORKER_ID,
@@ -83,12 +84,14 @@ import {
   clearDemoSessionState,
   createDefaultNotificationPrefs,
   createDefaultPersistedState,
+  createDemoTransitionController,
+  executeEnterDemoTransition,
   isDemoUserId,
   isFreshAuthEpoch,
   loadDemoSessionState,
+  migrateLegacyDemoFromLocalStorage,
   saveDemoSessionState,
   scrubLegacyAccountCredentials,
-  shouldClearOnSupabaseSignedOut,
   stripSensitiveFieldsForStorage,
 } from '../utils/authSessionHelpers';
 import {
@@ -160,6 +163,14 @@ function getSafeSessionStorage(): Storage | null {
   }
 }
 
+function getSafeLocalStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 function clearDemoSettlementPrefs(): void {
   try {
     if (typeof window !== 'undefined') {
@@ -177,8 +188,9 @@ function loadInitialState(): InitialLoadResult {
   let legacyPasswordRemoved = false;
 
   try {
-    const rawCurrent = localStorage.getItem(STORAGE_KEY);
-    const rawLegacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+    const localStore = getSafeLocalStorage();
+    const rawCurrent = localStore?.getItem(STORAGE_KEY) ?? null;
+    const rawLegacy = localStore?.getItem(LEGACY_STORAGE_KEY) ?? null;
     const raw = rawCurrent ?? rawLegacy;
 
     if (!raw) {
@@ -284,24 +296,34 @@ function loadInitialState(): InitialLoadResult {
           : defaultState.holidayCompensationTarget,
     };
 
-    // Always delete legacy storage key after migration/scrub so old passwords cannot linger.
-    if (rawLegacy !== null) {
-      localStorage.removeItem(LEGACY_STORAGE_KEY);
-    }
-
-    // If an older build stored Demo Worker inside localStorage, migrate it into isolated sessionStorage.
+    // If an older build stored Demo Worker inside localStorage, migrate it into isolated sessionStorage
+    // while preserving all valid Demo edits, logs, payslips, leaves, and preferences.
+    // The original localStorage copy is cleared ONLY if sessionStorage migration succeeds.
     if (isDemoUserId(sanitizedUser?.id)) {
-      const migratedDemo = buildDemoSessionState(
-        defaultState,
-        sanitizedUser?.language_pref ?? 'bn',
-        getCurrentMonthYear(),
-        getTodayIsoDate()
-      );
-      saveDemoSessionState(sessionStore, migratedDemo);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildCleanSignedOutState(defaultState)));
+      const migration = migrateLegacyDemoFromLocalStorage({
+        rawJson: raw,
+        parsed: {
+          ...parsed,
+          notifications: normalizedNotifications,
+          profile: hydratedProfile,
+        },
+        localStore,
+        sessionStore,
+        appStateKey: STORAGE_KEY,
+        legacyStorageKey: LEGACY_STORAGE_KEY,
+        fallbackBase: defaultState,
+        language: sanitizedUser?.language_pref === 'en' ? 'en' : 'bn',
+        monthYear: getCurrentMonthYear(),
+        todayIso: getTodayIsoDate(),
+      });
+
+      if (migration.status === 'migration_failed_source_kept') {
+        console.warn('Demo session migration to sessionStorage failed; legacy localStorage copy preserved.');
+      }
+
       return {
-        state: migratedDemo,
-        legacyPasswordRemoved,
+        state: migration.state ?? buildDemoSessionState(defaultState, 'bn', getCurrentMonthYear(), getTodayIsoDate()),
+        legacyPasswordRemoved: legacyPasswordRemoved || migration.legacyPasswordRemoved,
       };
     }
 
@@ -312,7 +334,10 @@ function loadInitialState(): InitialLoadResult {
       (scrubResult.removedPlaintextPasswords || !isSupabaseConfigured)
     ) {
       const clean = buildCleanSignedOutState(hydrated);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stripSensitiveFieldsForStorage(clean)));
+      localStore?.setItem(STORAGE_KEY, JSON.stringify(stripSensitiveFieldsForStorage(clean)));
+      if (rawLegacy !== null) {
+        localStore?.removeItem(LEGACY_STORAGE_KEY);
+      }
       return {
         state: clean,
         legacyPasswordRemoved: legacyPasswordRemoved || scrubResult.removedPlaintextPasswords,
@@ -320,8 +345,23 @@ function loadInitialState(): InitialLoadResult {
     }
 
     if (scrubResult.removedSensitiveFields) {
-      const scrubbedState = sanitizedUser ? stripSensitiveFieldsForStorage(hydrated) : buildCleanSignedOutState(hydrated);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(scrubbedState));
+      const scrubbedState = sanitizedUser
+        ? stripSensitiveFieldsForStorage(hydrated)
+        : buildCleanSignedOutState(hydrated);
+      localStore?.setItem(STORAGE_KEY, JSON.stringify(scrubbedState));
+    }
+
+    // Delete legacy key only after non-demo state has been safely handled/scrubbed.
+    if (rawLegacy !== null && localStore) {
+      if (!rawCurrent) {
+        localStore.setItem(
+          STORAGE_KEY,
+          JSON.stringify(
+            sanitizedUser ? stripSensitiveFieldsForStorage(hydrated) : buildCleanSignedOutState(hydrated)
+          )
+        );
+      }
+      localStore.removeItem(LEGACY_STORAGE_KEY);
     }
 
     // Never keep leftover real-user profile/records cached while signed out
@@ -545,6 +585,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const stateRef = useRef<PersistedState>(state);
   stateRef.current = state;
   const authEpochRef = useRef<number>(0);
+  const demoTransitionRef = useRef<DemoTransitionController | null>(null);
+  if (!demoTransitionRef.current) {
+    demoTransitionRef.current = createDemoTransitionController();
+  }
   const completedProfileUidRef = useRef<string | null>(null);
   const profileMutationSeqRef = useRef<number>(0);
   const pendingProfileSyncUidRef = useRef<string | null>(null);
@@ -620,6 +664,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!active || !isFreshAuthEpoch(hydrateEpoch, authEpochRef.current)) return;
         if (userRow?.is_banned) {
           authEpochRef.current += 1;
+          demoTransitionRef.current!.abortDemoEntry();
           clearDemoSessionState(getSafeSessionStorage());
           await sb.auth.signOut();
           setState((prev) => buildCleanSignedOutState(prev));
@@ -883,7 +928,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const { data: authSub } = sb.auth.onAuthStateChange(async (event, session) => {
       if (!active) return;
       if (event === 'SIGNED_OUT') {
-        if (!shouldClearOnSupabaseSignedOut(stateRef.current.user?.id)) {
+        if (!demoTransitionRef.current!.shouldHandleSupabaseSignedOut(stateRef.current.user?.id)) {
           return;
         }
         authEpochRef.current += 1;
@@ -898,6 +943,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Switching from Demo or another account starts a new epoch to discard stale async results.
         if (prevUserId !== session.user.id) {
           authEpochRef.current += 1;
+          demoTransitionRef.current!.abortDemoEntry();
           if (isDemoUserId(prevUserId)) {
             clearDemoSessionState(getSafeSessionStorage());
             clearDemoSettlementPrefs();
@@ -942,53 +988,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const enterDemoMode = useCallback(async () => {
-    const startEpoch = ++authEpochRef.current;
-    completedProfileUidRef.current = null;
-    pendingProfileSyncUidRef.current = null;
-    profileMutationSeqRef.current += 1;
-
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        if (sessionData.session) {
-          const { error: signOutError } = await supabase.auth.signOut();
-          if (signOutError) {
-            // Proceed into isolated demo sandbox locally, but clear any lingering real state.
-            console.warn('Supabase signOut warning during Demo entry:', signOutError.message);
-          }
+    const controller = demoTransitionRef.current!;
+    const result = await executeEnterDemoTransition({
+      getEpoch: () => authEpochRef.current,
+      incrementEpoch: () => ++authEpochRef.current,
+      controller,
+      supabaseReady: Boolean(isSupabaseConfigured && supabase),
+      hasActiveSession: async () => {
+        if (!supabase) return false;
+        const { data, error } = await supabase.auth.getSession();
+        if (error) {
+          throw new Error(error.message);
         }
-      } catch {
-        // Ignore network errors while switching to offline Demo Mode
-      }
-    }
-
-    if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) return;
-
-    clearDemoSettlementPrefs();
-    setState((prev) => {
-      const nextState = buildDemoSessionState(
-        buildCleanSignedOutState(prev),
-        language,
-        getCurrentMonthYear(),
-        getTodayIsoDate()
-      );
-      stateRef.current = nextState;
-      saveDemoSessionState(getSafeSessionStorage(), nextState);
-      try {
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify(stripSensitiveFieldsForStorage(buildCleanSignedOutState(prev)))
-        );
-      } catch {
-        // Ignore storage quota issues
-      }
-      return nextState;
+        return Boolean(data.session);
+      },
+      signOutSupabase: async () => {
+        if (!supabase) return { error: null };
+        const { error } = await supabase.auth.signOut();
+        return { error: error ? { message: error.message } : null };
+      },
+      onResetRefs: () => {
+        completedProfileUidRef.current = null;
+        pendingProfileSyncUidRef.current = null;
+        profileMutationSeqRef.current += 1;
+      },
+      onCommitDemoState: () => {
+        clearDemoSettlementPrefs();
+        setState((prev) => {
+          const cleanBase = buildCleanSignedOutState(prev);
+          const nextState = buildDemoSessionState(
+            cleanBase,
+            language,
+            getCurrentMonthYear(),
+            getTodayIsoDate()
+          );
+          stateRef.current = nextState;
+          saveDemoSessionState(getSafeSessionStorage(), nextState);
+          try {
+            localStorage.setItem(
+              STORAGE_KEY,
+              JSON.stringify(stripSensitiveFieldsForStorage(cleanBase))
+            );
+          } catch {
+            // Ignore storage quota issues
+          }
+          return nextState;
+        });
+      },
+      onClearPrivateStateOnFailure: () => {
+        clearDemoSessionState(getSafeSessionStorage());
+        clearDemoSettlementPrefs();
+        setState((prev) => {
+          const clean = buildCleanSignedOutState(prev);
+          stateRef.current = clean;
+          try {
+            localStorage.setItem(
+              STORAGE_KEY,
+              JSON.stringify(stripSensitiveFieldsForStorage(clean))
+            );
+          } catch {
+            // Ignore storage quota issues
+          }
+          return clean;
+        });
+      },
     });
+
+    if (result.aborted) {
+      return;
+    }
+    if (!result.ok) {
+      throw new Error(result.error || 'DEMO_ENTRY_FAILED');
+    }
   }, [language]);
 
   const resetDemoData = useCallback(() => {
     if (!isDemoUserId(stateRef.current.user?.id)) return;
     authEpochRef.current += 1;
+    demoTransitionRef.current!.abortDemoEntry();
     completedProfileUidRef.current = null;
     pendingProfileSyncUidRef.current = null;
     profileMutationSeqRef.current += 1;
@@ -1033,6 +1110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const startEpoch = ++authEpochRef.current;
+      demoTransitionRef.current!.abortDemoEntry();
       const { data, error } = await supabase.auth.signInWithPassword({
         email: cleanEmail,
         password,
@@ -1107,6 +1185,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const startEpoch = ++authEpochRef.current;
+      demoTransitionRef.current!.abortDemoEntry();
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
@@ -1172,6 +1251,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clearDemoSessionState(getSafeSessionStorage());
     clearDemoSettlementPrefs();
     authEpochRef.current += 1;
+    demoTransitionRef.current!.abortDemoEntry();
 
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
@@ -1199,6 +1279,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const signOut = useCallback(async () => {
     authEpochRef.current += 1;
+    demoTransitionRef.current!.abortDemoEntry();
     completedProfileUidRef.current = null;
     pendingProfileSyncUidRef.current = null;
     profileMutationSeqRef.current += 1;

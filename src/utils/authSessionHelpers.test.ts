@@ -359,3 +359,559 @@ test('isFreshAuthEpoch invalidates stale async operations after account switch',
   assert.equal(isFreshAuthEpoch(1, 1), true);
   assert.equal(isFreshAuthEpoch(1, 2), false);
 });
+
+// ---- PHASE 1 CORRECTION REGRESSION TESTS (1..11) ----
+
+test('Regression 1: valid legacy Demo snapshot migrates with all existing records preserved', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+  const legacyDemo = {
+    ...buildDemoSessionState(base, 'en', '2026-12', '2026-12-15'),
+    profile: {
+      ...buildDemoSessionState(base, 'en', '2026-12', '2026-12-15').profile,
+      full_name: 'Edited Demo Rahima',
+      worker_id: 'DEMO-CUSTOM-77',
+      base_salary: 18500,
+    },
+    attendance: [
+      {
+        id: 'att-demo-edited',
+        user_id: DEMO_WORKER_ID,
+        date: '2026-12-14',
+        status: 'present' as const,
+        note: 'Custom demo note',
+        is_holiday_adjustment: false,
+      },
+    ],
+    overtime: [
+      {
+        id: 'ot-demo-edited',
+        user_id: DEMO_WORKER_ID,
+        date: '2026-12-14',
+        hours: 3,
+        snack_bill: true,
+        night_bill: false,
+        calculated_amount: 420,
+      },
+    ],
+    leaves: [
+      {
+        id: 'lv-demo-edited',
+        user_id: DEMO_WORKER_ID,
+        leave_type: 'casual' as const,
+        start_date: '2026-12-10',
+        end_date: '2026-12-10',
+        status: 'approved' as const,
+        reason: 'Personal demo leave',
+      },
+    ],
+    paySlips: [
+      {
+        id: 'ps-demo-edited',
+        user_id: DEMO_WORKER_ID,
+        month_year: '2026-11',
+        basic_salary: 18500,
+        ot_amount: 1200,
+        allowances: 300,
+        festival_bonus: 0,
+        attendance_bonus: 500,
+        deductions: 0,
+        net_salary: 20500,
+      },
+    ],
+    holidayCompensationTarget: 4,
+    notificationPrefs: {
+      pushEnabled: true,
+      dailyLogReminder: false,
+      paydayAlert: true,
+      holidayCompAlert: false,
+    },
+  };
+
+  const rawJson = JSON.stringify(legacyDemo);
+  localStore.setItem(LEGACY_STORAGE_KEY, rawJson);
+
+  const result = migrateLegacyDemoFromLocalStorage({
+    rawJson,
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+    monthYear: '2026-12',
+    todayIso: '2026-12-15',
+  });
+
+  assert.equal(result.status, 'migrated_preserved');
+  assert.equal(result.usedFreshSeed, false);
+  assert.equal(result.sourceCleared, true);
+  assert.equal(result.state?.user?.language_pref, 'en');
+  assert.equal(result.state?.profile.full_name, 'Edited Demo Rahima');
+  assert.equal(result.state?.profile.worker_id, 'DEMO-CUSTOM-77');
+  assert.equal(result.state?.profile.base_salary, 18500);
+  assert.equal(result.state?.attendance[0].note, 'Custom demo note');
+  assert.equal(result.state?.overtime[0].calculated_amount, 420);
+  assert.equal(result.state?.leaves[0].reason, 'Personal demo leave');
+  assert.equal(result.state?.paySlips[0].net_salary, 20500);
+  assert.equal(result.state?.holidayCompensationTarget, 4);
+  assert.equal(result.state?.notificationPrefs.pushEnabled, true);
+  assert.equal(result.state?.notificationPrefs.dailyLogReminder, false);
+
+  // Saved in sessionStorage and cleared from legacy localStorage
+  assert.ok(sessionStore.getItem(DEMO_SESSION_STORAGE_KEY));
+  assert.equal(localStore.getItem(LEGACY_STORAGE_KEY), null);
+  const cleanedLocal = JSON.parse(localStore.getItem(APP_STATE_STORAGE_KEY) || '{}');
+  assert.equal(cleanedLocal.user, null);
+  assert.equal(cleanedLocal.attendance.length, 0);
+});
+
+test('Regression 2: legacy Demo snapshot with invalid identity is rejected and never preserves mismatched profile', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+  const badIdentity = {
+    ...buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15'),
+    profile: {
+      ...buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15').profile,
+      id: '99999999-9999-4999-8999-999999999999', // Mismatched real UUID!
+      full_name: 'Private Real Name',
+    },
+    attendance: [
+      {
+        id: 'att-secret',
+        user_id: '99999999-9999-4999-8999-999999999999',
+        date: '2026-12-14',
+        status: 'present' as const,
+        note: 'SECRET',
+        is_holiday_adjustment: false,
+      },
+    ],
+  };
+
+  const rawJson = JSON.stringify(badIdentity);
+  localStore.setItem(APP_STATE_STORAGE_KEY, rawJson);
+
+  const result = migrateLegacyDemoFromLocalStorage({
+    rawJson,
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+    monthYear: '2026-12',
+    todayIso: '2026-12-15',
+  });
+
+  assert.equal(result.status, 'recovered_fresh_seed');
+  assert.equal(result.usedFreshSeed, true);
+  assert.equal(result.state?.profile.id, DEMO_WORKER_ID);
+  assert.equal(result.state?.profile.full_name, 'রহিমা আক্তার / Rahima Akter');
+  assert.equal(JSON.stringify(result.state).includes('SECRET'), false);
+  assert.equal(JSON.stringify(result.state).includes('Private Real Name'), false);
+});
+
+test('Regression 3: corrupted legacy Demo JSON recovers safely to a fresh seed', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+  localStore.setItem(LEGACY_STORAGE_KEY, '{broken-json!!!');
+
+  const result = migrateLegacyDemoFromLocalStorage({
+    rawJson: '{broken-json!!!',
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+    monthYear: '2026-12',
+    todayIso: '2026-12-15',
+  });
+
+  assert.equal(result.status, 'recovered_fresh_seed');
+  assert.equal(result.usedFreshSeed, true);
+  assert.equal(result.sourceCleared, true);
+  assert.equal(result.state?.user?.id, DEMO_WORKER_ID);
+  assert.equal(result.state?.profile.id, DEMO_WORKER_ID);
+  assert.equal(localStore.getItem(LEGACY_STORAGE_KEY), null);
+});
+
+test('Regression 4: password, passwordHash, and token fields never survive migration', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+  const dirtyLegacy = {
+    ...buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15'),
+    accessToken: 'top-secret-access',
+    refreshToken: 'top-secret-refresh',
+    passwordHash: 'legacy-hash-abc',
+    user: {
+      id: DEMO_WORKER_ID,
+      email: DEMO_WORKER_EMAIL,
+      role: 'worker',
+      language_pref: 'bn',
+      token: 'embedded-user-token',
+    },
+    profile: {
+      ...buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15').profile,
+      full_name: 'Preserved Rahima',
+      password: 'profile-leaked-password',
+    },
+    registeredAccounts: [
+      {
+        email: DEMO_WORKER_EMAIL,
+        password: 'password123',
+        role: 'worker',
+        hasCompletedProfile: true,
+        userId: DEMO_WORKER_ID,
+      },
+      {
+        email: 'other.real@example.com',
+        password: 'realPlaintextPassword',
+        role: 'worker',
+        hasCompletedProfile: true,
+        userId: 'worker-real-99',
+      },
+    ],
+  };
+
+  const rawJson = JSON.stringify(dirtyLegacy);
+  const result = migrateLegacyDemoFromLocalStorage({
+    rawJson,
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+    monthYear: '2026-12',
+    todayIso: '2026-12-15',
+  });
+
+  assert.equal(result.status, 'migrated_preserved');
+  assert.equal(result.legacyPasswordRemoved, true);
+  assert.equal(result.state?.profile.full_name, 'Preserved Rahima');
+
+  const storedSession = sessionStore.getItem(DEMO_SESSION_STORAGE_KEY) || '';
+  const storedLocal = localStore.getItem(APP_STATE_STORAGE_KEY) || '';
+  for (const forbidden of [
+    'top-secret-access',
+    'top-secret-refresh',
+    'legacy-hash-abc',
+    'embedded-user-token',
+    'profile-leaked-password',
+    'password123',
+    'realPlaintextPassword',
+    '"password"',
+    '"passwordHash"',
+    '"accessToken"',
+    '"refreshToken"',
+    '"token"',
+  ]) {
+    assert.equal(storedSession.includes(forbidden), false, `sessionStorage leaked ${forbidden}`);
+    assert.equal(storedLocal.includes(forbidden), false, `localStorage leaked ${forbidden}`);
+  }
+});
+
+test('Regression 5: migration never copies real-user data or mixed non-demo rows into Demo Mode', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const realUuid = '22222222-2222-4222-8222-222222222222';
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+
+  // Case A: pure real-user snapshot is completely ignored
+  const realSnapshot = {
+    ...base,
+    user: { id: realUuid, email: 'real@factory.bd', role: 'worker', language_pref: 'bn' },
+    profile: { ...base.profile, id: realUuid, full_name: 'Real Secret User' },
+  };
+  const realRes = migrateLegacyDemoFromLocalStorage({
+    rawJson: JSON.stringify(realSnapshot),
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+  });
+  assert.equal(realRes.status, 'not_applicable');
+  assert.equal(realRes.state, null);
+  assert.equal(sessionStore.getItem(DEMO_SESSION_STORAGE_KEY), null);
+
+  // Case B: Demo snapshot contaminated with a real UUID record filters out only the real row
+  const demoBase = buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15');
+  const mixed = {
+    ...demoBase,
+    attendance: [
+      {
+        id: 'att-demo-ok',
+        user_id: DEMO_WORKER_ID,
+        date: '2026-12-14',
+        status: 'present' as const,
+        note: 'Demo row kept',
+        is_holiday_adjustment: false,
+      },
+      {
+        id: 'att-real-leak',
+        user_id: realUuid,
+        date: '2026-12-13',
+        status: 'absent' as const,
+        note: 'REAL_ROW_MUST_NOT_LEAK',
+        is_holiday_adjustment: false,
+      },
+    ],
+  };
+  const mixedRes = migrateLegacyDemoFromLocalStorage({
+    rawJson: JSON.stringify(mixed),
+    localStore,
+    sessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+  });
+  assert.equal(mixedRes.status, 'migrated_preserved');
+  assert.equal(mixedRes.state?.attendance.length, 1);
+  assert.equal(mixedRes.state?.attendance[0].note, 'Demo row kept');
+});
+
+test('Regression 6: sessionStorage write failure does not falsely succeed or destroy legacy localStorage copy', async () => {
+  const {
+    APP_STATE_STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    migrateLegacyDemoFromLocalStorage,
+  } = await import('./authSessionHelpers');
+
+  const localStore = createMemoryStorage();
+  const failingSessionStore: StorageLike = {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem: () => undefined,
+  };
+  const base = createDefaultPersistedState();
+  const validLegacy = {
+    ...buildDemoSessionState(base, 'bn', '2026-12', '2026-12-15'),
+    attendance: [
+      {
+        id: 'att-keep',
+        user_id: DEMO_WORKER_ID,
+        date: '2026-12-14',
+        status: 'present' as const,
+        note: 'Only valid copy',
+        is_holiday_adjustment: false,
+      },
+    ],
+  };
+  const rawJson = JSON.stringify(validLegacy);
+  localStore.setItem(LEGACY_STORAGE_KEY, rawJson);
+  localStore.setItem(APP_STATE_STORAGE_KEY, rawJson);
+
+  const result = migrateLegacyDemoFromLocalStorage({
+    rawJson,
+    localStore,
+    sessionStore: failingSessionStore,
+    appStateKey: APP_STATE_STORAGE_KEY,
+    legacyStorageKey: LEGACY_STORAGE_KEY,
+    fallbackBase: base,
+    language: 'bn',
+  });
+
+  assert.equal(result.status, 'migration_failed_source_kept');
+  assert.equal(result.sourceCleared, false);
+  // Original localStorage copies MUST remain intact!
+  assert.equal(localStore.getItem(LEGACY_STORAGE_KEY), rawJson);
+  assert.equal(localStore.getItem(APP_STATE_STORAGE_KEY), rawJson);
+});
+
+test('Regression 7 & 8: authenticated user enters Demo Mode cleanly even when Supabase emits SIGNED_OUT mid-transition', async () => {
+  const { createDemoTransitionController, executeEnterDemoTransition } = await import(
+    './authSessionHelpers'
+  );
+
+  const realUuid = '33333333-3333-4333-8333-333333333333';
+  let epoch = 1;
+  let activeUserId: string | null = realUuid;
+  let signedOutListenerRanReset = false;
+  let committedDemo = false;
+  let clearedOnFailure = false;
+  const controller = createDemoTransitionController();
+
+  const onAuthStateChangeSignedOut = () => {
+    if (!controller.shouldHandleSupabaseSignedOut(activeUserId)) {
+      return;
+    }
+    epoch += 1;
+    signedOutListenerRanReset = true;
+    activeUserId = null;
+  };
+
+  const result = await executeEnterDemoTransition({
+    getEpoch: () => epoch,
+    incrementEpoch: () => ++epoch,
+    controller,
+    supabaseReady: true,
+    hasActiveSession: async () => true,
+    signOutSupabase: async () => {
+      // Simulate Supabase synchronously/asynchronously firing SIGNED_OUT before signOut resolves
+      onAuthStateChangeSignedOut();
+      return { error: null };
+    },
+    onResetRefs: () => undefined,
+    onCommitDemoState: () => {
+      activeUserId = DEMO_WORKER_ID;
+      committedDemo = true;
+    },
+    onClearPrivateStateOnFailure: () => {
+      activeUserId = null;
+      clearedOnFailure = true;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.aborted, undefined);
+  assert.equal(committedDemo, true);
+  assert.equal(signedOutListenerRanReset, false);
+  assert.equal(clearedOnFailure, false);
+  assert.equal(activeUserId, DEMO_WORKER_ID);
+  assert.equal(controller.isIntentionalDemoSignOut(), false);
+  assert.equal(epoch, 2);
+});
+
+test('Regression 8b: failed Supabase sign-out during Demo entry never fakes success or leaves mixed state', async () => {
+  const { createDemoTransitionController, executeEnterDemoTransition } = await import(
+    './authSessionHelpers'
+  );
+
+  const realUuid = '33333333-3333-4333-8333-333333333333';
+  let epoch = 1;
+  let activeUserId: string | null = realUuid;
+  let committedDemo = false;
+  let clearedPrivate = false;
+  const controller = createDemoTransitionController();
+
+  const result = await executeEnterDemoTransition({
+    getEpoch: () => epoch,
+    incrementEpoch: () => ++epoch,
+    controller,
+    supabaseReady: true,
+    hasActiveSession: async () => true,
+    signOutSupabase: async () => ({ error: { message: 'Network unavailable' } }),
+    onResetRefs: () => undefined,
+    onCommitDemoState: () => {
+      committedDemo = true;
+      activeUserId = DEMO_WORKER_ID;
+    },
+    onClearPrivateStateOnFailure: () => {
+      clearedPrivate = true;
+      activeUserId = null;
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Network unavailable');
+  assert.equal(committedDemo, false);
+  assert.equal(clearedPrivate, true);
+  assert.equal(activeUserId, null);
+  assert.equal(controller.isIntentionalDemoSignOut(), false);
+});
+
+test('Regression 9: stale hydration started before Demo entry cannot overwrite new Demo state', async () => {
+  const { createDemoTransitionController, executeEnterDemoTransition } = await import(
+    './authSessionHelpers'
+  );
+
+  let epoch = 1;
+  let activeUserId: string | null = '44444444-4444-4444-8444-444444444444';
+  const controller = createDemoTransitionController();
+
+  // Start slow hydration while authenticated
+  const hydrationStartEpoch = epoch;
+  const staleHydration = async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    if (!isFreshAuthEpoch(hydrationStartEpoch, epoch)) {
+      return false; // Discarded safely
+    }
+    activeUserId = '44444444-4444-4444-8444-444444444444';
+    return true;
+  };
+
+  const hydrationPromise = staleHydration();
+  const demoResult = await executeEnterDemoTransition({
+    getEpoch: () => epoch,
+    incrementEpoch: () => ++epoch,
+    controller,
+    supabaseReady: false,
+    hasActiveSession: async () => false,
+    signOutSupabase: async () => ({ error: null }),
+    onResetRefs: () => undefined,
+    onCommitDemoState: () => {
+      activeUserId = DEMO_WORKER_ID;
+    },
+    onClearPrivateStateOnFailure: () => {
+      activeUserId = null;
+    },
+  });
+  const hydrationApplied = await hydrationPromise;
+
+  assert.equal(demoResult.ok, true);
+  assert.equal(hydrationApplied, false);
+  assert.equal(activeUserId, DEMO_WORKER_ID);
+});
+
+test('Regression 10: external Supabase SIGNED_OUT still clears authenticated private state', async () => {
+  const { createDemoTransitionController } = await import('./authSessionHelpers');
+  const controller = createDemoTransitionController();
+  const realUuid = '55555555-5555-4555-8555-555555555555';
+
+  assert.equal(controller.isIntentionalDemoSignOut(), false);
+  assert.equal(controller.shouldHandleSupabaseSignedOut(realUuid), true);
+
+  // Even after Demo entry finishes, real-user external SIGNED_OUT must be honored
+  const id = controller.beginDemoEntry(2);
+  controller.completeDemoEntry(id);
+  assert.equal(controller.shouldHandleSupabaseSignedOut(realUuid), true);
+  // While active in Demo Mode itself, late SIGNED_OUT does not wipe Demo sandbox
+  assert.equal(controller.shouldHandleSupabaseSignedOut(DEMO_WORKER_ID), false);
+});
+
+test('Regression 11: Demo Mode mutations remain strictly blocked from Supabase', () => {
+  assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, true), false);
+  assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, false), false);
+  assert.equal(canMutateSupabaseForUser('worker-local-01', true), false);
+  assert.equal(canMutateSupabaseForUser('11111111-1111-4111-8111-111111111111', true), true);
+});
