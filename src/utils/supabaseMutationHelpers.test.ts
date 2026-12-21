@@ -6,10 +6,13 @@ import { DEMO_WORKER_ID, canMutateSupabaseForUser } from './authSessionHelpers';
 import {
   MutationError,
   assertSupabaseSuccess,
+  buildHolidayConflictClearFilter,
   canSavePaySlipForMonth,
   classifySupabaseError,
   createInFlightMutationGuard,
+  doesRowMatchHolidayConflictFilter,
   executeAtomicRpcOrFallback,
+  executeIndependentDayLogDeleteFallback,
   executeOptimisticWithRollback,
   getLocalizedMutationErrorKey,
   isMissingRpcFunctionError,
@@ -651,10 +654,397 @@ describe('Phase 2 Final Correction — atomic RPC routing, fallback safety & rec
       assert.ok(src.includes(`.rpc('${rpc}'`), `Missing supabase.rpc('${rpc}') call`);
     }
     assert.ok(src.includes('committedAttInFallback'));
-    assert.ok(src.includes('deletedAttInFallback'));
+    assert.ok(src.includes('executeIndependentDayLogDeleteFallback'));
+    assert.ok(src.includes('fallbackDeleteBox'));
     assert.ok(src.includes('personalUpdatedInFallback'));
     assert.ok(src.includes('deletedPersonalInFallback'));
     assert.ok(src.includes('clearedConflictInFallback'));
+    assert.ok(src.includes('buildHolidayConflictClearFilter'));
+    assert.ok(src.includes('doesRowMatchHolidayConflictFilter'));
   });
 });
+
+describe('Phase 2 Final Correction 2 — Fix A: deleteDayLog independent fallback reconciliation', () => {
+  it('reconciles both rows deleted when both DELETE requests succeed', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => ({ error: null }),
+      deleteOvertime: async () => ({ error: null }),
+    });
+    assert.equal(res.allDeleted, true);
+    assert.equal(res.attendanceDeleted, true);
+    assert.equal(res.overtimeDeleted, true);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.primaryError, undefined);
+  });
+
+  it('reconciles attendance deleted when attendance succeeds and overtime returns { error }', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => ({ error: null }),
+      deleteOvertime: async () => ({ error: { code: '500', message: 'overtime delete failed' } }),
+    });
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, true);
+    assert.equal(res.overtimeDeleted, false);
+    assert.equal(res.attendanceExists, false);
+    assert.equal(res.overtimeExists, true);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.ok(res.primaryError instanceof MutationError);
+    assert.equal(res.primaryError.i18nKey, 'common.deleteFailed');
+  });
+
+  it('reconciles overtime deleted when overtime succeeds and attendance returns { error }', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => ({ error: { code: '42501', message: 'permission denied' } }),
+      deleteOvertime: async () => ({ error: null }),
+    });
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, false);
+    assert.equal(res.overtimeDeleted, true);
+    assert.equal(res.attendanceExists, true);
+    assert.equal(res.overtimeExists, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.ok(res.primaryError instanceof MutationError);
+    assert.equal(res.primaryError.kind, 'authorization');
+  });
+
+  it('keeps committed attendance deleted when overtime DELETE throws and refetch confirms overtime still exists', async () => {
+    let otRefetched = false;
+    let attRefetched = false;
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => ({ error: null }),
+      deleteOvertime: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      refetchAttendanceExists: async () => {
+        attRefetched = true;
+        return { exists: false, error: null };
+      },
+      refetchOvertimeExists: async () => {
+        otRefetched = true;
+        return { exists: true, error: null };
+      },
+    });
+    assert.equal(attRefetched, false); // Already known deleted
+    assert.equal(otRefetched, true);
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, true);
+    assert.equal(res.overtimeDeleted, false);
+    assert.equal(res.overtimeExists, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.primaryError?.kind, 'network');
+  });
+
+  it('keeps committed overtime deleted when attendance DELETE throws and refetch confirms attendance still exists', async () => {
+    let attRefetched = false;
+    let otRefetched = false;
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      deleteOvertime: async () => ({ error: null }),
+      refetchAttendanceExists: async () => {
+        attRefetched = true;
+        return { exists: true, error: null };
+      },
+      refetchOvertimeExists: async () => {
+        otRefetched = true;
+        return { exists: false, error: null };
+      },
+    });
+    assert.equal(attRefetched, true);
+    assert.equal(otRefetched, false);
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, false);
+    assert.equal(res.overtimeDeleted, true);
+    assert.equal(res.attendanceExists, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.primaryError?.kind, 'network');
+  });
+
+  it('does not guess when both DELETE requests throw and refetches fail', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      deleteOvertime: async () => {
+        throw new TypeError('Network timeout');
+      },
+      refetchAttendanceExists: async () => {
+        throw new TypeError('Offline');
+      },
+      refetchOvertimeExists: async () => ({ exists: null, error: { message: 'Offline' } }),
+    });
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, false);
+    assert.equal(res.overtimeDeleted, false);
+    assert.equal(res.attendanceExists, undefined);
+    assert.equal(res.overtimeExists, undefined);
+    assert.equal(res.hasUncertainOutcome, true);
+    assert.equal(res.shouldReconcileLocal, false);
+    assert.ok(res.primaryError instanceof MutationError);
+  });
+
+  it('reconciles lost/uncertain commit via authoritative refetch when server confirms row is gone', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => ({ error: null }),
+      deleteOvertime: async () => {
+        // Response lost AFTER Postgres committed the delete
+        throw new TypeError('Failed to fetch');
+      },
+      refetchOvertimeExists: async () => ({ exists: false, error: null }),
+    });
+    assert.equal(res.allDeleted, true);
+    assert.equal(res.attendanceDeleted, true);
+    assert.equal(res.overtimeDeleted, true);
+    assert.equal(res.overtimeExists, false);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.equal(res.primaryError, undefined);
+  });
+
+  it('handles mixed refetch truth: attendance still exists while overtime is confirmed gone', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      deleteOvertime: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      refetchAttendanceExists: async () => ({ exists: true, error: null }),
+      refetchOvertimeExists: async () => ({ exists: false, error: null }),
+    });
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, false);
+    assert.equal(res.attendanceExists, true);
+    assert.equal(res.overtimeDeleted, true);
+    assert.equal(res.overtimeExists, false);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.ok(res.primaryError instanceof MutationError);
+  });
+
+  it('handles mixed refetch truth: overtime still exists while attendance is confirmed gone', async () => {
+    const res = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      deleteOvertime: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      refetchAttendanceExists: async () => ({ exists: false, error: null }),
+      refetchOvertimeExists: async () => ({ exists: true, error: null }),
+    });
+    assert.equal(res.allDeleted, false);
+    assert.equal(res.attendanceDeleted, true);
+    assert.equal(res.attendanceExists, false);
+    assert.equal(res.overtimeDeleted, false);
+    assert.equal(res.overtimeExists, true);
+    assert.equal(res.hasUncertainOutcome, false);
+    assert.equal(res.shouldReconcileLocal, true);
+    assert.ok(res.primaryError instanceof MutationError);
+  });
+
+  it('aborts reconciliation when auth epoch changes during delete or refetch', async () => {
+    let epoch = 1;
+    const resAfterDelete = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        epoch = 2;
+        return { error: null };
+      },
+      deleteOvertime: async () => ({ error: null }),
+      getEpoch: () => epoch,
+    });
+    assert.equal(resAfterDelete.stale, true);
+    assert.equal(resAfterDelete.shouldReconcileLocal, false);
+
+    let epoch2 = 10;
+    const resAfterRefetch = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      deleteOvertime: async () => ({ error: null }),
+      refetchAttendanceExists: async () => {
+        epoch2 = 11;
+        return { exists: false, error: null };
+      },
+      getEpoch: () => epoch2,
+    });
+    assert.equal(resAfterRefetch.stale, true);
+    assert.equal(resAfterRefetch.shouldReconcileLocal, false);
+  });
+
+  it('never allows Demo Mode to call Supabase deleteDayLog RPC or fallback', () => {
+    assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, true), false);
+    assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, false), false);
+  });
+
+  it('retries cleanly after partial fallback without restoring deleted records or creating duplicates', async () => {
+    const dbAtt = new Set<string>(['2026-12-20']);
+    const dbOt = new Set<string>(['2026-12-20']);
+    let otFailOnce = true;
+
+    const first = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        dbAtt.delete('2026-12-20');
+        return { error: null };
+      },
+      deleteOvertime: async () => {
+        if (otFailOnce) {
+          otFailOnce = false;
+          throw new TypeError('Failed to fetch');
+        }
+        dbOt.delete('2026-12-20');
+        return { error: null };
+      },
+      refetchOvertimeExists: async () => ({ exists: dbOt.has('2026-12-20'), error: null }),
+    });
+    assert.equal(first.attendanceDeleted, true);
+    assert.equal(first.overtimeDeleted, false);
+    assert.equal(dbAtt.has('2026-12-20'), false);
+    assert.equal(dbOt.has('2026-12-20'), true);
+
+    const retry = await executeIndependentDayLogDeleteFallback({
+      deleteAttendance: async () => {
+        dbAtt.delete('2026-12-20');
+        return { error: null };
+      },
+      deleteOvertime: async () => {
+        dbOt.delete('2026-12-20');
+        return { error: null };
+      },
+    });
+    assert.equal(retry.allDeleted, true);
+    assert.equal(dbAtt.size, 0);
+    assert.equal(dbOt.size, 0);
+  });
+});
+
+describe('Phase 2 Final Correction 2 — Fix B: holiday conflict target row integrity', () => {
+  const userA = '11111111-1111-4111-8111-111111111111';
+  const userB = '22222222-2222-4222-8222-222222222222';
+
+  it('clears ONLY the exact matching general_duty row referencing p_alternative_holiday_date', () => {
+    const filter = buildHolidayConflictClearFilter({
+      userId: userA,
+      workDate: '2026-12-18',
+      dutyType: 'general_duty',
+      alternativeHolidayDate: '2026-12-24',
+      replaceHolidayConflictWorkDate: '2026-12-11',
+    });
+    assert.deepEqual(filter, {
+      user_id: userA,
+      date: '2026-12-11',
+      duty_type: 'general_duty',
+      alternative_holiday_date: '2026-12-24',
+    });
+
+    // Valid target row matches
+    assert.equal(
+      doesRowMatchHolidayConflictFilter(
+        { user_id: userA, date: '2026-12-11', duty_type: 'general_duty', alternative_holiday_date: '2026-12-24' },
+        filter!
+      ),
+      true
+    );
+    // General-duty row referencing a different holiday date does NOT match
+    assert.equal(
+      doesRowMatchHolidayConflictFilter(
+        { user_id: userA, date: '2026-12-11', duty_type: 'general_duty', alternative_holiday_date: '2026-12-25' },
+        filter!
+      ),
+      false
+    );
+    // Normal-duty row does NOT match
+    assert.equal(
+      doesRowMatchHolidayConflictFilter(
+        { user_id: userA, date: '2026-12-11', duty_type: 'normal', alternative_holiday_date: '2026-12-24' },
+        filter!
+      ),
+      false
+    );
+    // Another user's row NEVER matches
+    assert.equal(
+      doesRowMatchHolidayConflictFilter(
+        { user_id: userB, date: '2026-12-11', duty_type: 'general_duty', alternative_holiday_date: '2026-12-24' },
+        filter!
+      ),
+      false
+    );
+    // Row modified concurrently to normal / null does NOT match
+    assert.equal(
+      doesRowMatchHolidayConflictFilter(
+        { user_id: userA, date: '2026-12-11', duty_type: 'normal', alternative_holiday_date: null },
+        filter!
+      ),
+      false
+    );
+  });
+
+  it('rejects self-date replacement, same alt holiday date, non-general duty, and empty fields', () => {
+    assert.equal(
+      buildHolidayConflictClearFilter({
+        userId: userA,
+        workDate: '2026-12-18',
+        dutyType: 'general_duty',
+        alternativeHolidayDate: '2026-12-24',
+        replaceHolidayConflictWorkDate: '2026-12-18', // equals workDate
+      }),
+      null
+    );
+    assert.equal(
+      buildHolidayConflictClearFilter({
+        userId: userA,
+        workDate: '2026-12-18',
+        dutyType: 'general_duty',
+        alternativeHolidayDate: '2026-12-18', // same as workDate
+        replaceHolidayConflictWorkDate: '2026-12-11',
+      }),
+      null
+    );
+    assert.equal(
+      buildHolidayConflictClearFilter({
+        userId: userA,
+        workDate: '2026-12-18',
+        dutyType: 'normal',
+        alternativeHolidayDate: '2026-12-24',
+        replaceHolidayConflictWorkDate: '2026-12-11',
+      }),
+      null
+    );
+    assert.equal(
+      buildHolidayConflictClearFilter({
+        userId: userA,
+        workDate: '2026-12-18',
+        dutyType: 'general_duty',
+        alternativeHolidayDate: null,
+        replaceHolidayConflictWorkDate: '2026-12-11',
+      }),
+      null
+    );
+  });
+
+  it('verifies migration 011 SQL and AppContext legacy fallback enforce identical target-row conditions (static check only, NOT live Postgres)', () => {
+    const sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/20261221_011_phase2_atomic_mutation_rpcs.sql'),
+      'utf8'
+    );
+    assert.match(sql, /p_duty_type\s*=\s*'general_duty'\s+and\s+p_alternative_holiday_date\s+is\s+not\s+null\s+and\s+p_replace_holiday_conflict_date\s+is\s+not\s+null\s+and\s+p_replace_holiday_conflict_date\s*<>\s*p_date/i);
+    assert.match(sql, /where\s+user_id\s*=\s*v_uid\s+and\s+date\s*=\s*p_replace_holiday_conflict_date\s+and\s+duty_type\s*=\s*'general_duty'\s+and\s+alternative_holiday_date\s*=\s*p_alternative_holiday_date;/i);
+    assert.match(sql, /'cleared_conflict_count',\s*v_cleared_conflict_count/i);
+
+    const appCtx = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AppContext.tsx'), 'utf8');
+    assert.ok(appCtx.includes(".eq('user_id', conflictFilter.user_id)"));
+    assert.ok(appCtx.includes(".eq('date', conflictFilter.date)"));
+    assert.ok(appCtx.includes(".eq('duty_type', conflictFilter.duty_type)"));
+    assert.ok(appCtx.includes(".eq('alternative_holiday_date', conflictFilter.alternative_holiday_date)"));
+    assert.ok(appCtx.includes(".select('date')"));
+    assert.ok(appCtx.includes('cleared_conflict_count'));
+  });
+});
+
 

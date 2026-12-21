@@ -99,12 +99,16 @@ import {
 } from '../utils/accountSecurityHelpers';
 import { isValidEmailAddress } from '../utils/passwordStrength';
 import {
+  type DayLogDeleteReconciliationResult,
   MutationError,
   assertSupabaseSuccess,
+  buildHolidayConflictClearFilter,
   canSavePaySlipForMonth,
   classifySupabaseError,
   createInFlightMutationGuard,
+  doesRowMatchHolidayConflictFilter,
   executeAtomicRpcOrFallback,
+  executeIndependentDayLogDeleteFallback,
   executeOptimisticWithRollback,
   isSchemaColumnFallbackError,
 } from '../utils/supabaseMutationHelpers';
@@ -2333,8 +2337,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const userId = curState.user?.id ?? curState.profile.id;
         const opEpoch = authEpochRef.current;
 
-        let deletedAttInFallback = false;
-        let deletedOtInFallback = false;
+        const fallbackDeleteBox: { result: DayLogDeleteReconciliationResult | null } = {
+          result: null,
+        };
 
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
           try {
@@ -2343,31 +2348,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               runRpc: async () =>
                 await supabase!.rpc('rpc_delete_day_log', { p_date: date }),
               legacyFallback: async () => {
-                const [attDelRes, otDelRes] = await Promise.all([
-                  supabase!.from('attendance').delete().eq('user_id', userId).eq('date', date),
-                  supabase!.from('overtime').delete().eq('user_id', userId).eq('date', date),
-                ]);
-                if (!attDelRes.error) deletedAttInFallback = true;
-                if (!otDelRes.error) deletedOtInFallback = true;
-                assertSupabaseSuccess(attDelRes, 'Failed to delete attendance record', 'common.deleteFailed');
-                assertSupabaseSuccess(otDelRes, 'Failed to delete overtime record', 'common.deleteFailed');
+                const outcome = await executeIndependentDayLogDeleteFallback({
+                  deleteAttendance: async () =>
+                    await supabase!.from('attendance').delete().eq('user_id', userId).eq('date', date),
+                  deleteOvertime: async () =>
+                    await supabase!.from('overtime').delete().eq('user_id', userId).eq('date', date),
+                  refetchAttendanceExists: async () => {
+                    const res = await supabase!
+                      .from('attendance')
+                      .select('id')
+                      .eq('user_id', userId)
+                      .eq('date', date)
+                      .maybeSingle();
+                    if (res.error) return { exists: null, error: res.error };
+                    return { exists: Boolean(res.data), error: null };
+                  },
+                  refetchOvertimeExists: async () => {
+                    const res = await supabase!
+                      .from('overtime')
+                      .select('id')
+                      .eq('user_id', userId)
+                      .eq('date', date)
+                      .maybeSingle();
+                    if (res.error) return { exists: null, error: res.error };
+                    return { exists: Boolean(res.data), error: null };
+                  },
+                  getEpoch: () => authEpochRef.current,
+                });
+                fallbackDeleteBox.result = outcome;
+                if (outcome.stale) {
+                  return undefined;
+                }
+                if (!outcome.allDeleted) {
+                  throw (
+                    outcome.primaryError ??
+                    new MutationError(
+                      classifySupabaseError(
+                        new Error('Failed to delete day log'),
+                        'Failed to delete day log',
+                        'common.deleteFailed'
+                      )
+                    )
+                  );
+                }
                 return undefined;
               },
               fallbackMessage: 'Failed to delete day log',
               fallbackI18nKey: 'common.deleteFailed',
               onLegacyFallback: warnLegacyRpcFallback,
             });
-            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current) || fallbackDeleteBox.result?.stale) return;
           } catch (err) {
-            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-            // Honest reconciliation: only drop records whose delete actually committed in Postgres
-            if (deletedAttInFallback || deletedOtInFallback) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current) || fallbackDeleteBox.result?.stale) return;
+            // Authoritative reconciliation: remove only records confirmed deleted in Postgres
+            // (never restore committed deletes or guess uncertain outcomes).
+            const reconciled = fallbackDeleteBox.result;
+            if (reconciled?.shouldReconcileLocal) {
+              const confirmedAttDeleted = reconciled.attendanceDeleted;
+              const confirmedOtDeleted = reconciled.overtimeDeleted;
               setState((prev) => ({
                 ...prev,
-                attendance: deletedAttInFallback
+                attendance: confirmedAttDeleted
                   ? prev.attendance.filter((a) => a.date !== date)
                   : prev.attendance,
-                overtime: deletedOtInFallback
+                overtime: confirmedOtDeleted
                   ? prev.overtime.filter((o) => o.date !== date)
                   : prev.overtime,
               }));
@@ -2897,15 +2941,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           params.overtimeDutyType ??
           (resolvedDutyType === 'general_duty' ? 'general_duty_ot' : 'regular_ot');
 
+        const conflictFilter = buildHolidayConflictClearFilter({
+          userId,
+          workDate: params.date,
+          dutyType: resolvedDutyType,
+          alternativeHolidayDate: cleanAltHoliday,
+          replaceHolidayConflictWorkDate: params.replaceHolidayConflictWorkDate,
+        });
         let resolvedAttId: string | undefined;
         let resolvedOtId: string | undefined;
         let clearedConflictInFallback = false;
+        let conflictRowClearedConfirmed = false;
+        let usedRemoteSupabase = false;
         let committedAttInFallback = false;
         let committedOtInFallback = false;
         let deletedOtInFallback = false;
         const hasOtPayload = effectiveHours > 0 || effectiveSnack || effectiveNight;
 
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+          usedRemoteSupabase = true;
           try {
             const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
               rpcName: 'rpc_upsert_attendance_and_ot',
@@ -2918,7 +2972,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   p_duty_type: resolvedDutyType,
                   p_alternative_holiday_date: cleanAltHoliday,
                   p_holiday_reason: cleanHolidayReason,
-                  p_replace_holiday_conflict_date: params.replaceHolidayConflictWorkDate ?? null,
+                  p_replace_holiday_conflict_date: conflictFilter ? conflictFilter.date : null,
                   p_ot_hours: effectiveHours,
                   p_snack_bill: effectiveSnack,
                   p_night_bill: effectiveNight,
@@ -2930,7 +2984,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   p_ot_break_duration: clampedBreakDuration,
                 }),
               legacyFallback: async () => {
-                if (params.replaceHolidayConflictWorkDate) {
+                if (conflictFilter) {
                   const conflictRes = await supabase!
                     .from('attendance')
                     .update({
@@ -2938,10 +2992,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       duty_type: 'normal',
                       holiday_reason: '',
                     })
-                    .eq('user_id', userId)
-                    .eq('date', params.replaceHolidayConflictWorkDate);
+                    .eq('user_id', conflictFilter.user_id)
+                    .eq('date', conflictFilter.date)
+                    .eq('duty_type', conflictFilter.duty_type)
+                    .eq('alternative_holiday_date', conflictFilter.alternative_holiday_date)
+                    .select('date');
                   assertSupabaseSuccess(conflictRes, 'Failed to clear conflicting holiday assignment', 'common.saveFailed');
-                  clearedConflictInFallback = true;
+                  clearedConflictInFallback =
+                    Array.isArray(conflictRes.data) && conflictRes.data.length > 0;
+                  conflictRowClearedConfirmed = clearedConflictInFallback;
                 }
 
                 const fullAttPayload = {
@@ -3031,6 +3090,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (rpcRes.mode === 'rpc' && rpcRes.data) {
               if (typeof rpcRes.data.attendance_id === 'string') resolvedAttId = rpcRes.data.attendance_id;
               if (typeof rpcRes.data.overtime_id === 'string') resolvedOtId = rpcRes.data.overtime_id;
+              if (typeof rpcRes.data.cleared_conflict_count === 'number') {
+                conflictRowClearedConfirmed = rpcRes.data.cleared_conflict_count > 0;
+              } else if (conflictFilter) {
+                conflictRowClearedConfirmed = true;
+              }
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           } catch (err) {
@@ -3044,9 +3108,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ) {
               setState((prev) => {
                 let nextAttendance =
-                  clearedConflictInFallback && params.replaceHolidayConflictWorkDate
+                  clearedConflictInFallback && conflictFilter
                     ? prev.attendance.map((a) =>
-                        a.date === params.replaceHolidayConflictWorkDate
+                        doesRowMatchHolidayConflictFilter(a, conflictFilter)
                           ? {
                               ...a,
                               duty_type: 'normal' as AttendanceDutyType,
@@ -3109,19 +3173,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         setState((prev) => {
-          const cleanedAttendance = params.replaceHolidayConflictWorkDate
-            ? prev.attendance.map((a) =>
-                a.date === params.replaceHolidayConflictWorkDate
-                  ? {
-                      ...a,
-                      duty_type: 'normal' as AttendanceDutyType,
-                      alternative_holiday_date: null,
-                      holiday_reason: '',
-                      alternative_holiday_status: null,
-                    }
-                  : a
-              )
-            : prev.attendance;
+          const shouldClearLocalConflict =
+            Boolean(conflictFilter) && (!usedRemoteSupabase || conflictRowClearedConfirmed);
+          const cleanedAttendance =
+            shouldClearLocalConflict && conflictFilter
+              ? prev.attendance.map((a) =>
+                  doesRowMatchHolidayConflictFilter(a, conflictFilter)
+                    ? {
+                        ...a,
+                        duty_type: 'normal' as AttendanceDutyType,
+                        alternative_holiday_date: null,
+                        holiday_reason: '',
+                        alternative_holiday_status: null,
+                      }
+                    : a
+                )
+              : prev.attendance;
 
           const existingAttIdx = cleanedAttendance.findIndex((a) => a.date === params.date);
           const attRecord: AttendanceRecord = {

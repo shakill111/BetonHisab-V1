@@ -268,6 +268,7 @@ declare
   v_status public.attendance_status;
   v_att_id uuid;
   v_ot_id uuid := null;
+  v_cleared_conflict_count integer := 0;
   v_safe_hours numeric(5, 2);
   v_safe_amount numeric(10, 2);
   v_safe_break integer;
@@ -310,12 +311,21 @@ begin
   end if;
   v_safe_break := least(360, greatest(0, coalesce(p_ot_break_duration, 0)));
 
-  if p_replace_holiday_conflict_date is not null and p_replace_holiday_conflict_date <> p_date then
+  -- Only clear a prior general-duty conflict row that actually references the
+  -- new entry's alternative_holiday_date (never unrelated, normal, or stale rows).
+  if p_duty_type = 'general_duty'
+     and p_alternative_holiday_date is not null
+     and p_replace_holiday_conflict_date is not null
+     and p_replace_holiday_conflict_date <> p_date then
     update public.attendance
     set alternative_holiday_date = null,
         duty_type = 'normal',
         holiday_reason = ''
-    where user_id = v_uid and date = p_replace_holiday_conflict_date;
+    where user_id = v_uid
+      and date = p_replace_holiday_conflict_date
+      and duty_type = 'general_duty'
+      and alternative_holiday_date = p_alternative_holiday_date;
+    get diagnostics v_cleared_conflict_count = row_count;
   end if;
 
   insert into public.attendance (
@@ -391,7 +401,8 @@ begin
   return jsonb_build_object(
     'ok', true,
     'attendance_id', v_att_id,
-    'overtime_id', v_ot_id
+    'overtime_id', v_ot_id,
+    'cleared_conflict_count', v_cleared_conflict_count
   );
 end;
 $$;

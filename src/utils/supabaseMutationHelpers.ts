@@ -352,3 +352,238 @@ export async function executeAtomicRpcOrFallback<T = unknown>(params: {
   return { mode: 'legacy_fallback', data };
 }
 
+export type DeleteStepStatus = 'deleted' | 'failed' | 'uncertain';
+
+export interface DeleteStepOutcome {
+  status: DeleteStepStatus;
+  error?: MutationError;
+}
+
+export interface DayLogDeleteReconciliationResult {
+  allDeleted: boolean;
+  attendanceDeleted: boolean;
+  overtimeDeleted: boolean;
+  shouldReconcileLocal: boolean;
+  attendanceExists?: boolean;
+  overtimeExists?: boolean;
+  primaryError?: MutationError;
+  hasUncertainOutcome: boolean;
+  stale?: boolean;
+}
+
+async function runIndependentDeleteStep(
+  fn: () => Promise<{ error?: SupabaseErrorLike | null } | null | undefined>,
+  fallbackMessage: string
+): Promise<DeleteStepOutcome> {
+  try {
+    const res = await fn();
+    if (res && res.error) {
+      return {
+        status: 'failed',
+        error: new MutationError(classifySupabaseError(res.error, fallbackMessage, 'common.deleteFailed')),
+      };
+    }
+    return { status: 'deleted' };
+  } catch (thrown) {
+    return {
+      status: 'uncertain',
+      error: new MutationError(classifySupabaseError(thrown, fallbackMessage, 'common.deleteFailed')),
+    };
+  }
+}
+
+async function safeRefetchRowExists(
+  fn?: () => Promise<{ exists: boolean | null; error?: SupabaseErrorLike | null }>
+): Promise<boolean | null> {
+  if (!fn) return null;
+  try {
+    const res = await fn();
+    if (!res || res.error || typeof res.exists !== 'boolean') return null;
+    return res.exists;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runs attendance and overtime DELETE requests independently using Promise.allSettled
+ * so a thrown transport exception on one request never masks the outcome of the other.
+ * When a transport failure leaves commit state uncertain, performs an optional
+ * authenticated, user-scoped re-fetch and reconciles local state from the server's
+ * authoritative result without guessing.
+ */
+export async function executeIndependentDayLogDeleteFallback(params: {
+  deleteAttendance: () => Promise<{ error?: SupabaseErrorLike | null } | null | undefined>;
+  deleteOvertime: () => Promise<{ error?: SupabaseErrorLike | null } | null | undefined>;
+  refetchAttendanceExists?: () => Promise<{ exists: boolean | null; error?: SupabaseErrorLike | null }>;
+  refetchOvertimeExists?: () => Promise<{ exists: boolean | null; error?: SupabaseErrorLike | null }>;
+  getEpoch?: () => number;
+}): Promise<DayLogDeleteReconciliationResult> {
+  const startEpoch = params.getEpoch?.();
+
+  const [attSettled, otSettled] = await Promise.allSettled([
+    runIndependentDeleteStep(params.deleteAttendance, 'Failed to delete attendance record'),
+    runIndependentDeleteStep(params.deleteOvertime, 'Failed to delete overtime record'),
+  ]);
+
+  if (params.getEpoch && startEpoch !== undefined && params.getEpoch() !== startEpoch) {
+    return {
+      allDeleted: false,
+      attendanceDeleted: false,
+      overtimeDeleted: false,
+      shouldReconcileLocal: false,
+      hasUncertainOutcome: false,
+      stale: true,
+    };
+  }
+
+  const attOutcome: DeleteStepOutcome =
+    attSettled.status === 'fulfilled'
+      ? attSettled.value
+      : {
+          status: 'uncertain',
+          error: new MutationError(
+            classifySupabaseError(attSettled.reason, 'Failed to delete attendance record', 'common.deleteFailed')
+          ),
+        };
+  const otOutcome: DeleteStepOutcome =
+    otSettled.status === 'fulfilled'
+      ? otSettled.value
+      : {
+          status: 'uncertain',
+          error: new MutationError(
+            classifySupabaseError(otSettled.reason, 'Failed to delete overtime record', 'common.deleteFailed')
+          ),
+        };
+
+  let attendanceDeleted = attOutcome.status === 'deleted';
+  let overtimeDeleted = otOutcome.status === 'deleted';
+  let attendanceExists: boolean | undefined =
+    attOutcome.status === 'deleted' ? false : attOutcome.status === 'failed' ? true : undefined;
+  let overtimeExists: boolean | undefined =
+    otOutcome.status === 'deleted' ? false : otOutcome.status === 'failed' ? true : undefined;
+
+  const needAttRefetch = attOutcome.status === 'uncertain' && Boolean(params.refetchAttendanceExists);
+  const needOtRefetch = otOutcome.status === 'uncertain' && Boolean(params.refetchOvertimeExists);
+
+  if (needAttRefetch || needOtRefetch) {
+    const [attRefetchRes, otRefetchRes] = await Promise.all([
+      needAttRefetch ? safeRefetchRowExists(params.refetchAttendanceExists) : Promise.resolve(null),
+      needOtRefetch ? safeRefetchRowExists(params.refetchOvertimeExists) : Promise.resolve(null),
+    ]);
+
+    if (params.getEpoch && startEpoch !== undefined && params.getEpoch() !== startEpoch) {
+      return {
+        allDeleted: false,
+        attendanceDeleted: false,
+        overtimeDeleted: false,
+        shouldReconcileLocal: false,
+        hasUncertainOutcome: false,
+        stale: true,
+      };
+    }
+
+    if (needAttRefetch && attRefetchRes !== null) {
+      attendanceExists = attRefetchRes;
+      attendanceDeleted = attRefetchRes === false;
+    }
+    if (needOtRefetch && otRefetchRes !== null) {
+      overtimeExists = otRefetchRes;
+      overtimeDeleted = otRefetchRes === false;
+    }
+  }
+
+  const hasUncertainOutcome =
+    (attOutcome.status === 'uncertain' && attendanceExists === undefined) ||
+    (otOutcome.status === 'uncertain' && overtimeExists === undefined);
+
+  const allDeleted = attendanceDeleted && overtimeDeleted;
+  const shouldReconcileLocal = attendanceDeleted || overtimeDeleted;
+
+  let primaryError: MutationError | undefined;
+  if (!allDeleted) {
+    if (!attendanceDeleted && attOutcome.error) {
+      primaryError = attOutcome.error;
+    } else if (!overtimeDeleted && otOutcome.error) {
+      primaryError = otOutcome.error;
+    } else {
+      primaryError = new MutationError(
+        classifySupabaseError(
+          new Error('Day log deletion could not be fully confirmed'),
+          'Failed to delete day log',
+          'common.deleteFailed'
+        )
+      );
+    }
+  }
+
+  return {
+    allDeleted,
+    attendanceDeleted,
+    overtimeDeleted,
+    shouldReconcileLocal,
+    attendanceExists,
+    overtimeExists,
+    primaryError,
+    hasUncertainOutcome,
+  };
+}
+
+export interface HolidayConflictClearFilter {
+  user_id: string;
+  date: string;
+  duty_type: 'general_duty';
+  alternative_holiday_date: string;
+}
+
+/**
+ * Builds the strict target-row filter for clearing a conflicting general-duty
+ * alternative holiday assignment. Matches the PostgreSQL RPC condition in
+ * migration 011 so unrelated, normal-duty, self-date, or stale rows can never
+ * be cleared.
+ */
+export function buildHolidayConflictClearFilter(params: {
+  userId: string;
+  workDate: string;
+  dutyType: string;
+  alternativeHolidayDate: string | null | undefined;
+  replaceHolidayConflictWorkDate: string | null | undefined;
+}): HolidayConflictClearFilter | null {
+  const conflictDate = (params.replaceHolidayConflictWorkDate ?? '').trim();
+  const altHoliday = (params.alternativeHolidayDate ?? '').trim();
+  if (
+    !params.userId ||
+    params.dutyType !== 'general_duty' ||
+    !altHoliday ||
+    !conflictDate ||
+    conflictDate === params.workDate ||
+    altHoliday === params.workDate
+  ) {
+    return null;
+  }
+  return {
+    user_id: params.userId,
+    date: conflictDate,
+    duty_type: 'general_duty',
+    alternative_holiday_date: altHoliday,
+  };
+}
+
+export function doesRowMatchHolidayConflictFilter(
+  row: {
+    user_id?: string | null;
+    date: string;
+    duty_type?: string | null;
+    alternative_holiday_date?: string | null;
+  },
+  filter: HolidayConflictClearFilter
+): boolean {
+  return (
+    row.user_id === filter.user_id &&
+    row.date === filter.date &&
+    row.duty_type === filter.duty_type &&
+    row.alternative_holiday_date === filter.alternative_holiday_date
+  );
+}
+
+
