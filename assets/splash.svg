@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2732 2732" fill="none">
+  <rect width="2732" height="2732" fill="#000000"/>
+
+  <!-- Centered BetonHisab Folded 'B' Emblem -->
+  <g transform="translate(1086 926) scale(0.546875)">
+    <rect width="1024" height="1024" rx="236" fill="#0B0D0E" stroke="#39FF14" stroke-opacity="0.32" stroke-width="8"/>
+    <path d="M 410 220 L 675 362 L 675 442 L 410 300 Z" fill="#39FF14"/>
+    <path d="M 432 518 L 570 426 L 642 470 L 504 562 Z" fill="#39FF14"/>
+    <path d="M 498 564 L 742 642 L 664 708 L 434 624 Z" fill="#39FF14"/>
+    <path
+      d="M 326 242 C 326 208 358 190 388 206 L 412 220 L 412 798 C 412 830 444 848 474 832 L 732 694 C 762 678 780 648 780 614 L 780 572 C 780 546 764 522 740 512 L 548 432 L 660 364 C 686 348 702 320 702 290 L 702 362 C 702 396 684 426 654 442 L 244 696 L 244 614 L 584 402 C 602 390 612 372 612 350 L 392 232 C 362 216 326 238 326 272 L 326 764 C 326 798 344 828 374 844 L 468 892 C 492 904 520 904 544 890 L 764 762 C 788 748 802 722 802 694 L 802 630"
+      stroke="#FFFFFF"
+      stroke-width="62"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <text
+    x="1366"
+    y="1636"
+    text-anchor="middle"
+    fill="#FFFFFF"
+    font-family="Plus Jakarta Sans, Manrope, system-ui, sans-serif"
+    font-size="96"
+    font-weight="800"
+    letter-spacing="-2"
+  >
+    Beton<tspan fill="#39FF14">Hisab</tspan>
+  </text>
+</svg>

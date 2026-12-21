@@ -1,0 +1,1418 @@
+import type {
+  AttendanceRecord,
+  EstablishmentType,
+  Gender,
+  HolidayEvent,
+  HolidayEventType,
+  LeaveAccrualMethod,
+  LeaveBalanceAdjustment,
+  LeaveBalanceSnapshot,
+  LeaveCategoryRule,
+  LeaveDayPortion,
+  LeavePolicySettings,
+  LeaveRequest,
+  LeaveStatus,
+  LeaveType,
+  OvertimeRecord,
+} from '../types/rmg';
+import {
+  calculateServiceTenure,
+  compareIsoDates,
+  countInclusiveDays,
+  getTodayIsoDate,
+  parseIsoDateParts,
+} from './dateHelpers';
+import { isGeneralDutyRecord, isOvertimeOnlyDutyRecord, isValidIsoDateString } from './fridayDutyEngine';
+
+export const ACTIVE_LEAVE_STATUSES: ReadonlySet<LeaveStatus> = new Set([
+  'approved',
+  'taken',
+  'partially_taken',
+]);
+
+export const NON_DEDUCTING_LEAVE_STATUSES: ReadonlySet<LeaveStatus> = new Set([
+  'draft',
+  'rejected',
+  'cancelled',
+]);
+
+export const UNPAID_LEAVE_TYPES: ReadonlySet<LeaveType> = new Set(['unpaid']);
+
+export const DEFAULT_WEEKLY_OFF_DAY = 5; // Friday (0=Sun ... 5=Fri, 6=Sat)
+
+export function createDefaultLeavePolicySettings(): LeavePolicySettings {
+  return {
+    establishment_type: 'factory',
+    weekly_off_day: DEFAULT_WEEKLY_OFF_DAY,
+    earned_leave_divisor: 18,
+    earned_leave_max_cap: 40,
+    maternity_entitlement_days: 120,
+    festival_holiday_entitlement_days: 13,
+    reserve_pending_balance: false,
+    allow_intentional_overlap: false,
+    updated_at: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+/**
+ * Authoritative baseline statutory leave & holiday rules mapped against
+ * Bangladesh Labour Act, 2006 and 2025/2026 Amendment updates.
+ * Rules whose exact Gazette/DIFE text could not be fetched directly are explicitly
+ * marked `secondary_verified_pending_gazette` or `unverified` and remain user-configurable.
+ */
+export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
+  {
+    id: 'rule-casual-2006',
+    leave_type: 'casual',
+    label_en: 'Casual Leave (CL)',
+    label_bn: 'নৈমিত্তিক ছুটি (CL)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 10,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 10,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 10,
+    encashment_eligible: false,
+    requires_medical_doc: false,
+    partial_day_allowed: true,
+    effective_from: '2006-10-11',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'newspaper'],
+    legal_source: 'Bangladesh Labour Act, 2006',
+    legal_section: 'Sec. 115',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: '10 paid days per calendar year; does not carry forward. Tea plantation workers excluded under Sec. 115.',
+    verification_note_bn: 'প্রতি পঞ্জিকা বর্ষে ১০ দিন সবেতন; পরবর্তী বছরে জমা হয় না। চা-বাগান শ্রমিকরা ধারা ১১৫ থেকে বাদ।',
+  },
+  {
+    id: 'rule-sick-2006',
+    leave_type: 'sick',
+    label_en: 'Sick Leave (SL)',
+    label_bn: 'অসুস্থতাজনিত ছুটি (SL)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 14,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 14,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 14,
+    encashment_eligible: false,
+    requires_medical_doc: true,
+    partial_day_allowed: true,
+    effective_from: '2006-10-11',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation'],
+    legal_source: 'Bangladesh Labour Act, 2006',
+    legal_section: 'Sec. 116',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: '14 paid days per calendar year; medical certificate from a registered practitioner is generally required. Does not carry forward.',
+    verification_note_bn: 'প্রতি পঞ্জিকা বর্ষে ১৪ দিন সবেতন; সাধারণত নিবন্ধিত চিকিৎসকের সনদ প্রয়োজন। পরবর্তী বছরে জমা হয় না।',
+  },
+  {
+    id: 'rule-annual-2006',
+    leave_type: 'annual',
+    label_en: 'Earned / Annual Leave (EL)',
+    label_bn: 'অর্জিত / বাৎসরিক ছুটি (EL)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 0,
+    accrual_method: 'per_workday',
+    accrual_rate: 18,
+    min_service_months: 12,
+    carry_forward_allowed: true,
+    max_accumulation: 40,
+    encashment_eligible: true,
+    requires_medical_doc: false,
+    partial_day_allowed: true,
+    effective_from: '2006-10-11',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour Act, 2006 & 2025/2026 Amendments',
+    legal_section: 'Sec. 117 & Sec. 119',
+    verification_status: 'unverified',
+    verification_note_en: 'Standard BLA 2006 adult rule: 1 day per 18 workdays (factory/commercial/shop/transport), 1:22 (tea plantation), 1:11 (newspaper) after 1 year continuous service. Cap 40d (factory) or 60d (commercial/refused). Some 2025/2026 sources reference 1:14 for factories—kept configurable until Gazette text is verified.',
+    verification_note_bn: 'মূল শ্রম আইন ২০০৬ অনুযায়ী ১ বছর চাকরির পর প্রতি ১৮ কর্মদিবসে ১ দিন (চা-বাগান ২২, সংবাদপত্র ১১)। কারখানায় সর্বোচ্চ ৪০ দিন, বাণিজ্যিক/বাতিলকৃত ৬০ দিন। ২০২৫/২০২৬ সংশোধনীতে কিছু সূত্রে কারখানার জন্য ১৪ দিনের কথা থাকায় এটি পরিবর্তনযোগ্য রাখা হয়েছে।',
+  },
+  {
+    id: 'rule-maternity-2026',
+    leave_type: 'maternity',
+    label_en: 'Maternity Leave (ML)',
+    label_bn: 'মাতৃত্বকালীন ছুটি (ML)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 120,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 120,
+    min_service_months: 6,
+    carry_forward_allowed: false,
+    max_accumulation: 120,
+    encashment_eligible: false,
+    requires_medical_doc: true,
+    partial_day_allowed: false,
+    effective_from: '2025-11-17',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour (Amendment) Ordinance, 2025 / Act 2026',
+    legal_section: 'Sec. 46',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Extended from 112 days (16 weeks) to 120 days (60 pre-natal + 60 post-natal) for eligible female workers with 6+ months service. Legacy 112-day rule remains configurable for pre-amendment or transition policies.',
+    verification_note_bn: '২০২৫/২০২৬ সংশোধনীতে যোগ্য নারী শ্রমিকদের (কমপক্ষে ৬ মাস চাকরি) মাতৃত্বকালীন ছুটি ১১২ দিন থেকে বাড়িয়ে ১২০ দিন (৬০+৬০) করা হয়েছে। পুরোনো ১১২ দিনের নিয়ম প্রয়োজনে পরিবর্তনযোগ্য।',
+  },
+  {
+    id: 'rule-maternity-legacy',
+    leave_type: 'maternity',
+    label_en: 'Maternity Leave (ML)',
+    label_bn: 'মাতৃত্বকালীন ছুটি (ML)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 112,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 112,
+    min_service_months: 6,
+    carry_forward_allowed: false,
+    max_accumulation: 112,
+    encashment_eligible: false,
+    requires_medical_doc: true,
+    partial_day_allowed: false,
+    effective_from: '2006-10-11',
+    effective_to: '2025-11-16',
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour Act, 2006 (Pre-2025 Amendment)',
+    legal_section: 'Sec. 46',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Pre-amendment statutory rule: 16 weeks (112 days) — 8 weeks before and 8 weeks after delivery.',
+    verification_note_bn: 'সংশোধন-পূর্ব নিয়ম: ১৬ সপ্তাহ (১১২ দিন) — প্রসবের আগে ৮ সপ্তাহ ও পরে ৮ সপ্তাহ।',
+  },
+  {
+    id: 'rule-festival-2026',
+    leave_type: 'festival_holiday',
+    label_en: 'Festival Holiday (FH)',
+    label_bn: 'উৎসব ছুটি (FH)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 13,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 13,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 13,
+    encashment_eligible: false,
+    requires_medical_doc: false,
+    partial_day_allowed: false,
+    effective_from: '2025-11-17',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour (Amendment) Ordinance, 2025 / Act 2026',
+    legal_section: 'Sec. 118(1)',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Increased from 11 to at least 13 paid festival holidays per calendar year. Working on a festival holiday triggers separate festival compensation.',
+    verification_note_bn: 'সংশোধনী অনুযায়ী বছরে ন্যূনতম সবেতন উৎসব ছুটি ১১ দিন থেকে বাড়িয়ে ১৩ দিন করা হয়েছে। উৎসব ছুটিতে ডিউটি করলে আলাদা ক্ষতিপূরণ প্রযোজ্য।',
+  },
+  {
+    id: 'rule-festival-legacy',
+    leave_type: 'festival_holiday',
+    label_en: 'Festival Holiday (FH)',
+    label_bn: 'উৎসব ছুটি (FH)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 11,
+    accrual_method: 'fixed_annual',
+    accrual_rate: 11,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 11,
+    encashment_eligible: false,
+    requires_medical_doc: false,
+    partial_day_allowed: false,
+    effective_from: '2006-10-11',
+    effective_to: '2025-11-16',
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour Act, 2006 (Pre-2025 Amendment)',
+    legal_section: 'Sec. 118(1)',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Pre-amendment minimum 11 paid festival holidays per calendar year.',
+    verification_note_bn: 'সংশোধন-পূর্ব বছরে ন্যূনতম ১১ দিন সবেতন উৎসব ছুটি।',
+  },
+  {
+    id: 'rule-cwh-2006',
+    leave_type: 'compensatory_weekly_holiday',
+    label_en: 'Compensatory Weekly Holiday (CWH)',
+    label_bn: 'ক্ষতিপূরণমূলক সাপ্তাহিক ছুটি (CWH)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 0,
+    accrual_method: 'manual',
+    accrual_rate: 0,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 30,
+    encashment_eligible: false,
+    requires_medical_doc: false,
+    partial_day_allowed: false,
+    effective_from: '2006-10-11',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport'],
+    legal_source: 'Bangladesh Labour Act, 2006',
+    legal_section: 'Sec. 103 & Sec. 104',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Compensatory holiday of equal duration when exempted from a weekly holiday. Distinct from Alternative Holiday linked to Friday General Duty.',
+    verification_note_bn: 'সাপ্তাহিক ছুটি থেকে অব্যাহতি দেওয়া হলে সমসংখ্যক ক্ষতিপূরণমূলক ছুটি প্রাপ্য। এটি জেনারেল ডিউটির বিকল্প ছুটি থেকে আলাদা।',
+  },
+  {
+    id: 'rule-unpaid-policy',
+    leave_type: 'unpaid',
+    label_en: 'Leave Without Pay (LWP)',
+    label_bn: 'বিনা বেতনে ছুটি (LWP)',
+    source_type: 'company_policy',
+    is_paid: false,
+    annual_entitlement: 0,
+    accrual_method: 'company_defined',
+    accrual_rate: 0,
+    min_service_months: 0,
+    carry_forward_allowed: false,
+    max_accumulation: 365,
+    encashment_eligible: false,
+    requires_medical_doc: false,
+    partial_day_allowed: true,
+    effective_from: '2006-10-11',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper', 'custom'],
+    legal_source: 'Company Policy',
+    legal_section: 'N/A',
+    verification_status: 'company_policy',
+    verification_note_en: 'Unpaid leave approved by the employer. Deducted once from payroll and excluded from earned-leave worked days.',
+    verification_note_bn: 'কর্তৃপক্ষ কর্তৃক অনুমোদিত বিনা বেতনে ছুটি। বেতন থেকে একবার কর্তন হয় এবং অর্জিত ছুটির কর্মদিবসে গণ্য হয় না।',
+  },
+];
+
+export function getDefaultAccrualDivisorForEstablishment(
+  establishmentType: EstablishmentType
+): number {
+  switch (establishmentType) {
+    case 'tea_plantation':
+      return 22;
+    case 'newspaper':
+      return 11;
+    case 'factory':
+    case 'commercial_industrial':
+    case 'shop':
+    case 'road_transport':
+    case 'custom':
+    default:
+      return 18;
+  }
+}
+
+export function getDefaultEarnedLeaveCapForEstablishment(
+  establishmentType: EstablishmentType
+): number {
+  return establishmentType === 'commercial_industrial' || establishmentType === 'shop' ? 60 : 40;
+}
+
+export function getWeeklyHolidayEntitlementDays(establishmentType: EstablishmentType): number {
+  return establishmentType === 'commercial_industrial' || establishmentType === 'shop' ? 1.5 : 1;
+}
+
+/**
+ * Checks whether a date falls on the employee's configured weekly-off weekday.
+ * Default weekday is 5 (Friday) to match Bangladesh RMG norms.
+ */
+export function isConfiguredWeeklyOffDate(
+  isoDate: string,
+  weeklyOffDay: number = DEFAULT_WEEKLY_OFF_DAY
+): boolean {
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return false;
+  const safeDay = Number.isInteger(weeklyOffDay) && weeklyOffDay >= 0 && weeklyOffDay <= 6
+    ? weeklyOffDay
+    : DEFAULT_WEEKLY_OFF_DAY;
+  const dt = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  return dt.getUTCDay() === safeDay;
+}
+
+/**
+ * Returns the effective day count of a leave record, honoring half-day / partial-day selections.
+ */
+export function getLeaveRecordDayCount(lv: Pick<LeaveRequest, 'start_date' | 'end_date' | 'day_portion' | 'total_days'>): number {
+  if (typeof lv.total_days === 'number' && Number.isFinite(lv.total_days) && lv.total_days > 0) {
+    return Math.round(lv.total_days * 100) / 100;
+  }
+  const inclusive = countInclusiveDays(lv.start_date, lv.end_date);
+  if (inclusive <= 0) return 0;
+  if (
+    inclusive === 1 &&
+    (lv.day_portion === 'first_half' || lv.day_portion === 'second_half')
+  ) {
+    return 0.5;
+  }
+  return inclusive;
+}
+
+/**
+ * Enumerates all ISO dates covered by a leave record.
+ */
+export function expandLeaveDates(lv: Pick<LeaveRequest, 'start_date' | 'end_date'>): string[] {
+  const count = countInclusiveDays(lv.start_date, lv.end_date);
+  if (count <= 0 || count > 366) return [];
+  const start = parseIsoDateParts(lv.start_date);
+  if (!start) return [];
+  const dates: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const dt = new Date(Date.UTC(start.year, start.month - 1, start.day + i));
+    dates.push(
+      `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        dt.getUTCDate()
+      ).padStart(2, '0')}`
+    );
+  }
+  return dates;
+}
+
+export function getLeaveRecordYear(lv: Pick<LeaveRequest, 'start_date' | 'leave_year'>): number {
+  if (typeof lv.leave_year === 'number' && Number.isInteger(lv.leave_year) && lv.leave_year >= 2000) {
+    return lv.leave_year;
+  }
+  const parts = parseIsoDateParts(lv.start_date);
+  return parts?.year ?? new Date().getFullYear();
+}
+
+export function isRuleEffectiveForDate(rule: LeaveCategoryRule, referenceDateIso: string): boolean {
+  if (!rule.is_active) return false;
+  if (rule.effective_from && compareIsoDates(referenceDateIso, rule.effective_from) < 0) {
+    return false;
+  }
+  if (rule.effective_to && compareIsoDates(referenceDateIso, rule.effective_to) > 0) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves active leave rules for a given calendar year and policy configuration.
+ * Historical years keep rules effective on that year's reference date so policy updates
+ * never retroactively distort past leave records.
+ */
+export function resolveEffectiveLeaveRules(params: {
+  year: number;
+  policy: LeavePolicySettings;
+  customRules?: LeaveCategoryRule[];
+  referenceDateIso?: string;
+}): LeaveCategoryRule[] {
+  const { year, policy, customRules = [] } = params;
+  const refDate = params.referenceDateIso ?? `${year}-12-31`;
+
+  // Start with statutory defaults effective on refDate, latest effective_from wins per leave_type
+  const selectedByKey = new Map<string, LeaveCategoryRule>();
+  const sortedDefaults = [...STATUTORY_LEAVE_RULE_DEFAULTS].sort((a, b) =>
+    a.effective_from.localeCompare(b.effective_from)
+  );
+
+  for (const base of sortedDefaults) {
+    if (!isRuleEffectiveForDate(base, refDate)) continue;
+    const rule: LeaveCategoryRule = { ...base };
+
+    // Apply policy overrides cleanly for forward years or explicit user policy
+    if (rule.leave_type === 'annual') {
+      rule.accrual_rate =
+        policy.earned_leave_divisor > 0
+          ? policy.earned_leave_divisor
+          : getDefaultAccrualDivisorForEstablishment(policy.establishment_type);
+      rule.max_accumulation =
+        policy.earned_leave_max_cap > 0
+          ? policy.earned_leave_max_cap
+          : getDefaultEarnedLeaveCapForEstablishment(policy.establishment_type);
+    } else if (rule.leave_type === 'maternity' && year >= 2026) {
+      if (policy.maternity_entitlement_days > 0) {
+        rule.annual_entitlement = policy.maternity_entitlement_days;
+        rule.accrual_rate = policy.maternity_entitlement_days;
+        rule.max_accumulation = policy.maternity_entitlement_days;
+      }
+    } else if (rule.leave_type === 'festival_holiday' && year >= 2026) {
+      if (policy.festival_holiday_entitlement_days > 0) {
+        rule.annual_entitlement = policy.festival_holiday_entitlement_days;
+        rule.accrual_rate = policy.festival_holiday_entitlement_days;
+        rule.max_accumulation = policy.festival_holiday_entitlement_days;
+      }
+    }
+
+    selectedByKey.set(rule.leave_type, rule);
+  }
+
+  // Merge user/company overrides and custom leave categories
+  const sortedCustom = [...customRules].sort((a, b) =>
+    a.effective_from.localeCompare(b.effective_from)
+  );
+  for (const cr of sortedCustom) {
+    if (!isRuleEffectiveForDate(cr, refDate)) continue;
+    const key = cr.leave_type === 'custom' ? cr.id : cr.leave_type;
+    selectedByKey.set(key, { ...cr });
+  }
+
+  return Array.from(selectedByKey.values());
+}
+
+/**
+ * Checks whether a leave rule is marked as paid using its configured rule (fallback for LWP).
+ */
+export function isLeaveTypePaid(
+  leaveType: LeaveType,
+  customCategoryId: string | null | undefined,
+  rules: LeaveCategoryRule[]
+): boolean {
+  if (UNPAID_LEAVE_TYPES.has(leaveType)) return false;
+  const matched =
+    leaveType === 'custom' && customCategoryId
+      ? rules.find((r) => r.id === customCategoryId)
+      : rules.find((r) => r.leave_type === leaveType);
+  return matched ? matched.is_paid : true;
+}
+
+/**
+ * Returns a fractional day count for a specific leave record strictly inside a given YYYY-MM month
+ * or YYYY year or [rangeStart .. rangeEnd] date window.
+ */
+export function countLeaveDaysInRange(
+  lv: LeaveRequest,
+  rangeStart: string,
+  rangeEnd: string
+): number {
+  const dates = expandLeaveDates(lv);
+  if (dates.length === 0) return 0;
+  const isHalfDay =
+    dates.length === 1 &&
+    (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
+  let total = 0;
+  for (const d of dates) {
+    if (compareIsoDates(d, rangeStart) >= 0 && compareIsoDates(d, rangeEnd) <= 0) {
+      total += isHalfDay ? 0.5 : 1;
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/**
+ * Counts strictly eligible worked days from attendance records for Earned Leave accrual.
+ * Explicitly excludes:
+ * - Absent days
+ * - Compensatory / holiday adjustment off-days (`is_holiday_adjustment`)
+ * - Weekly-off days without General Duty
+ * - Ordinary holiday dates unless actually worked
+ * - OT-only duty (not present in `attendance`)
+ * - Approved unpaid leave dates
+ */
+export function countEligibleWorkedDaysForEarnedLeave(params: {
+  attendance: AttendanceRecord[];
+  overtime?: OvertimeRecord[];
+  leaves?: LeaveRequest[];
+  holidayEvents?: HolidayEvent[];
+  joinDate?: string;
+  asOfDate: string;
+  weeklyOffDay?: number;
+}): number {
+  const {
+    attendance,
+    overtime = [],
+    leaves = [],
+    holidayEvents = [],
+    joinDate,
+    asOfDate,
+    weeklyOffDay = DEFAULT_WEEKLY_OFF_DAY,
+  } = params;
+
+  const otByDate = new Map<string, OvertimeRecord>();
+  for (const ot of overtime) {
+    if (ot.date) otByDate.set(ot.date, ot);
+  }
+
+  const nonWorkingHolidayDates = new Set<string>();
+  for (const h of holidayEvents) {
+    if (h.status === 'cancelled') continue;
+    if (
+      h.event_type === 'government_holiday' ||
+      h.event_type === 'factory_declared_holiday' ||
+      h.event_type === 'festival_holiday' ||
+      h.event_type === 'weekly_off_override' ||
+      h.event_type === 'compensatory_weekly_holiday' ||
+      h.event_type === 'alternative_holiday'
+    ) {
+      nonWorkingHolidayDates.add(h.date);
+    }
+  }
+
+  const unpaidLeaveDates = new Set<string>();
+  for (const lv of leaves) {
+    if (lv.leave_type !== 'unpaid') continue;
+    if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
+    for (const d of expandLeaveDates(lv)) {
+      unpaidLeaveDates.add(d);
+    }
+  }
+
+  const eligibleDates = new Set<string>();
+  for (const att of attendance) {
+    if (!isValidIsoDateString(att.date)) continue;
+    if (joinDate && isValidIsoDateString(joinDate) && compareIsoDates(att.date, joinDate) < 0) {
+      continue;
+    }
+    if (isValidIsoDateString(asOfDate) && compareIsoDates(att.date, asOfDate) > 0) {
+      continue;
+    }
+    if (att.status === 'absent') continue;
+    if (att.is_holiday_adjustment) continue;
+    if (unpaidLeaveDates.has(att.date)) continue;
+    // Skip pure OT-only records if mis-attached
+    const ot = otByDate.get(att.date);
+    if (isOvertimeOnlyDutyRecord(ot, att)) continue;
+
+    // General Duty counts as a normal eligible worked day
+    if (isGeneralDutyRecord(att)) {
+      eligibleDates.add(att.date);
+      continue;
+    }
+
+    // Legacy unlinked friday_duty / holiday_duty actually worked count as worked days
+    if (att.status === 'friday_duty' || att.status === 'holiday_duty') {
+      eligibleDates.add(att.date);
+      continue;
+    }
+
+    // Regular present day — exclude if it's purely a non-worked weekly off/holiday placeholder
+    if (att.status === 'present') {
+      // An explicit 'present' log on a non-weekly-off / non-holiday date is eligible;
+      // on a weekly off or holiday, it only counts if the worker explicitly worked (not marked as off).
+      if (!isConfiguredWeeklyOffDate(att.date, weeklyOffDay) || !nonWorkingHolidayDates.has(att.date)) {
+        eligibleDates.add(att.date);
+      }
+    }
+  }
+
+  return eligibleDates.size;
+}
+
+export interface AuthoritativeEarnedLeaveResult {
+  eligibleServiceCompleted: boolean;
+  serviceMonths: number;
+  eligibleWorkedDays: number;
+  divisor: number;
+  grossAccruedDays: number;
+  openingBalance: number;
+  carryForwardDays: number;
+  manualAdjustments: number;
+  refusedLeaveAdjustments: number;
+  usedDays: number;
+  encashedDays: number;
+  uncappedBalance: number;
+  maxAccumulationCap: number;
+  cappedAtLimit: boolean;
+  remainingDays: number;
+  encashableDays: number;
+}
+
+/**
+ * Single authoritative Earned Leave (EL) calculation engine shared across
+ * LeavesPage, FinalSettlementPage, and Balance Ledger.
+ */
+export function calculateAuthoritativeEarnedLeave(params: {
+  joinDate?: string;
+  asOfDate: string;
+  eligibleWorkedDays: number;
+  divisor: number;
+  maxAccumulationCap: number;
+  minServiceMonths?: number;
+  openingBalance?: number;
+  carryForwardDays?: number;
+  manualAdjustments?: number;
+  refusedLeaveAdjustments?: number;
+  usedDays?: number;
+  encashedDays?: number;
+  encashmentEligible?: boolean;
+}): AuthoritativeEarnedLeaveResult {
+  const safeWorked = Math.max(0, Math.floor(Number.isFinite(params.eligibleWorkedDays) ? params.eligibleWorkedDays : 0));
+  const safeDivisor = Math.max(1, Math.floor(Number.isFinite(params.divisor) ? params.divisor : 18));
+  const safeCap = Math.max(1, Number.isFinite(params.maxAccumulationCap) ? params.maxAccumulationCap : 40);
+  const minServiceMonths = Math.max(0, params.minServiceMonths ?? 12);
+
+  let serviceMonths = minServiceMonths;
+  if (params.joinDate && isValidIsoDateString(params.joinDate) && isValidIsoDateString(params.asOfDate)) {
+    const tenure = calculateServiceTenure(params.joinDate, params.asOfDate);
+    serviceMonths = tenure.isValid ? tenure.years * 12 + tenure.months : 0;
+  }
+
+  const eligibleServiceCompleted = serviceMonths >= minServiceMonths;
+  const grossAccruedDays = eligibleServiceCompleted ? Math.floor(safeWorked / safeDivisor) : 0;
+
+  const openingBalance = Number(params.openingBalance ?? 0) || 0;
+  const carryForwardDays = Math.max(0, Number(params.carryForwardDays ?? 0) || 0);
+  const manualAdjustments = Number(params.manualAdjustments ?? 0) || 0;
+  const refusedLeaveAdjustments = Math.max(0, Number(params.refusedLeaveAdjustments ?? 0) || 0);
+  const usedDays = Math.max(0, Number(params.usedDays ?? 0) || 0);
+  const encashedDays = Math.max(0, Number(params.encashedDays ?? 0) || 0);
+
+  const rawTotalAvailable =
+    openingBalance +
+    grossAccruedDays +
+    carryForwardDays +
+    manualAdjustments +
+    refusedLeaveAdjustments -
+    usedDays -
+    encashedDays;
+
+  const uncappedBalance = Math.max(0, Math.round(rawTotalAvailable * 100) / 100);
+  const effectiveCap = refusedLeaveAdjustments > 0 ? Math.max(safeCap, 60) : safeCap;
+  const cappedAtLimit = uncappedBalance > effectiveCap;
+  const remainingDays = Math.min(effectiveCap, uncappedBalance);
+  const encashableDays = params.encashmentEligible === false ? 0 : remainingDays;
+
+  return {
+    eligibleServiceCompleted,
+    serviceMonths,
+    eligibleWorkedDays: safeWorked,
+    divisor: safeDivisor,
+    grossAccruedDays,
+    openingBalance,
+    carryForwardDays,
+    manualAdjustments,
+    refusedLeaveAdjustments,
+    usedDays,
+    encashedDays,
+    uncappedBalance,
+    maxAccumulationCap: effectiveCap,
+    cappedAtLimit,
+    remainingDays,
+    encashableDays,
+  };
+}
+
+/**
+ * Checks Maternity Leave eligibility under Bangladesh Labour Act Sec. 46.
+ */
+export function evaluateMaternityEligibility(params: {
+  joinDate?: string;
+  referenceDate: string;
+  gender?: Gender | '';
+  minServiceMonths?: number;
+}): {
+  serviceEligible: boolean;
+  serviceMonths: number;
+  genderNote: 'eligible' | 'female_only_notice' | 'unspecified';
+} {
+  const minMonths = Math.max(0, params.minServiceMonths ?? 6);
+  let serviceMonths = 0;
+  if (params.joinDate && isValidIsoDateString(params.joinDate) && isValidIsoDateString(params.referenceDate)) {
+    const tenure = calculateServiceTenure(params.joinDate, params.referenceDate);
+    serviceMonths = tenure.isValid ? tenure.years * 12 + tenure.months : 0;
+  }
+  const genderNote =
+    params.gender === 'female'
+      ? 'eligible'
+      : params.gender === 'male'
+        ? 'female_only_notice'
+        : 'unspecified';
+
+  return {
+    serviceEligible: serviceMonths >= minMonths,
+    serviceMonths,
+    genderNote,
+  };
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Computes a complete, consistent leave balance snapshot for one rule/category in a given year.
+ * Formula:
+ *   Remaining = Opening + Eligible Accrued + Carry Forward + Approved Adjustments - Used - Encashment
+ *   (Pending reduces Remaining ONLY when `reservePendingBalance` is true.)
+ * Rejected, cancelled, and draft applications NEVER deduct leave.
+ */
+export function computeLeaveBalanceForRule(params: {
+  rule: LeaveCategoryRule;
+  year: number;
+  leaves: LeaveRequest[];
+  adjustments: LeaveBalanceAdjustment[];
+  reservePendingBalance?: boolean;
+  eligibleWorkedDaysForYear?: number;
+  joinDate?: string;
+  asOfDate?: string;
+}): LeaveBalanceSnapshot {
+  const {
+    rule,
+    year,
+    leaves,
+    adjustments,
+    reservePendingBalance = false,
+    eligibleWorkedDaysForYear = 0,
+    joinDate,
+    asOfDate = `${year}-12-31`,
+  } = params;
+
+  const yearStart = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
+
+  const matchesRule = (lv: LeaveRequest) =>
+    rule.leave_type === 'custom'
+      ? lv.leave_type === 'custom' && lv.custom_category_id === rule.id
+      : lv.leave_type === rule.leave_type;
+
+  let usedDays = 0;
+  let pendingDays = 0;
+  let approvedDays = 0;
+  let rejectedDays = 0;
+  let cancelledDays = 0;
+
+  for (const lv of leaves) {
+    if (!matchesRule(lv)) continue;
+    const daysInYear = countLeaveDaysInRange(lv, yearStart, yearEnd);
+    if (daysInYear <= 0) continue;
+
+    switch (lv.status) {
+      case 'approved':
+        approvedDays += daysInYear;
+        usedDays += daysInYear;
+        break;
+      case 'taken':
+      case 'partially_taken':
+        approvedDays += daysInYear;
+        usedDays += daysInYear;
+        break;
+      case 'pending':
+        pendingDays += daysInYear;
+        break;
+      case 'rejected':
+        rejectedDays += daysInYear;
+        break;
+      case 'cancelled':
+        cancelledDays += daysInYear;
+        break;
+      case 'draft':
+      default:
+        break;
+    }
+  }
+
+  let openingBalance = 0;
+  let carryForward = 0;
+  let manualAdjustment = 0;
+  let refusedAdjustment = 0;
+  let encashment = 0;
+
+  for (const adj of adjustments) {
+    if (adj.leave_year !== year) continue;
+    const adjMatch =
+      rule.leave_type === 'custom'
+        ? adj.leave_type === 'custom' && adj.custom_category_id === rule.id
+        : adj.leave_type === rule.leave_type;
+    if (!adjMatch) continue;
+
+    switch (adj.adjustment_type) {
+      case 'opening_balance':
+        openingBalance += adj.days;
+        break;
+      case 'carry_forward':
+        carryForward += adj.days;
+        break;
+      case 'manual_adjustment':
+        manualAdjustment += adj.days;
+        break;
+      case 'refused_leave_adjustment':
+        refusedAdjustment += Math.max(0, adj.days);
+        break;
+      case 'encashment':
+        encashment += Math.max(0, adj.days);
+        break;
+    }
+  }
+
+  // Enforce carry-forward eligibility
+  if (!rule.carry_forward_allowed) {
+    carryForward = 0;
+  }
+
+  let accruedLeave = 0;
+  let annualEntitlement = rule.annual_entitlement;
+  let cappedAtLimit = false;
+  let remainingBalance = 0;
+
+  if (rule.accrual_method === 'per_workday') {
+    const el = calculateAuthoritativeEarnedLeave({
+      joinDate,
+      asOfDate,
+      eligibleWorkedDays: eligibleWorkedDaysForYear,
+      divisor: rule.accrual_rate > 0 ? rule.accrual_rate : 18,
+      maxAccumulationCap: rule.max_accumulation > 0 ? rule.max_accumulation : 40,
+      minServiceMonths: rule.min_service_months,
+      openingBalance,
+      carryForwardDays: carryForward,
+      manualAdjustments: manualAdjustment,
+      refusedLeaveAdjustments: refusedAdjustment,
+      usedDays: usedDays + (reservePendingBalance ? pendingDays : 0),
+      encashedDays: encashment,
+      encashmentEligible: rule.encashment_eligible,
+    });
+    accruedLeave = el.grossAccruedDays;
+    annualEntitlement = el.grossAccruedDays;
+    cappedAtLimit = el.cappedAtLimit;
+    remainingBalance = el.remainingDays;
+  } else if (rule.accrual_method === 'per_service_period') {
+    let completedMonths = 0;
+    if (joinDate && isValidIsoDateString(joinDate) && isValidIsoDateString(asOfDate)) {
+      const tenure = calculateServiceTenure(joinDate, asOfDate);
+      if (tenure.isValid) {
+        completedMonths = Math.min(12, tenure.years * 12 + tenure.months);
+      }
+    }
+    accruedLeave = round2(completedMonths * Math.max(0, rule.accrual_rate));
+    const rawRemaining =
+      openingBalance +
+      accruedLeave +
+      carryForward +
+      manualAdjustment +
+      refusedAdjustment -
+      usedDays -
+      encashment -
+      (reservePendingBalance ? pendingDays : 0);
+    const cappedVal =
+      rule.max_accumulation > 0 ? Math.min(rule.max_accumulation, rawRemaining) : rawRemaining;
+    cappedAtLimit = rule.max_accumulation > 0 && rawRemaining > rule.max_accumulation;
+    remainingBalance = round2(Math.max(0, cappedVal));
+  } else {
+    // Fixed annual, manual, or company_defined
+    const rawEntitlement =
+      rule.accrual_method === 'fixed_annual' ? Math.max(0, rule.annual_entitlement) : 0;
+    const rawRemaining =
+      openingBalance +
+      rawEntitlement +
+      carryForward +
+      manualAdjustment +
+      refusedAdjustment -
+      usedDays -
+      encashment -
+      (reservePendingBalance ? pendingDays : 0);
+    remainingBalance =
+      rule.leave_type === 'unpaid' ? 0 : round2(Math.max(0, rawRemaining));
+  }
+
+  return {
+    leave_type: rule.leave_type,
+    custom_category_id: rule.leave_type === 'custom' ? rule.id : null,
+    rule_id: rule.id,
+    year,
+    opening_balance: round2(openingBalance),
+    annual_entitlement: round2(annualEntitlement),
+    accrued_leave: round2(accruedLeave),
+    carry_forward: round2(carryForward),
+    used_leave: round2(usedDays),
+    pending_leave: round2(pendingDays),
+    approved_leave: round2(approvedDays),
+    rejected_leave: round2(rejectedDays),
+    cancelled_leave: round2(cancelledDays),
+    manual_adjustment: round2(manualAdjustment + refusedAdjustment),
+    encashment: round2(encashment),
+    remaining_balance: round2(remainingBalance),
+    capped_at_limit: cappedAtLimit,
+  };
+}
+
+/**
+ * Computes eligible carry-forward balance rolling over from `fromYear` into `fromYear + 1`.
+ */
+export function computeCarryForwardToNextYear(params: {
+  rule: LeaveCategoryRule;
+  fromYearSnapshot: LeaveBalanceSnapshot;
+}): number {
+  const { rule, fromYearSnapshot } = params;
+  if (!rule.carry_forward_allowed) return 0;
+  const maxCap = rule.max_accumulation > 0 ? rule.max_accumulation : fromYearSnapshot.remaining_balance;
+  return round2(Math.max(0, Math.min(maxCap, fromYearSnapshot.remaining_balance)));
+}
+
+export function computeAllLeaveBalances(params: {
+  rules: LeaveCategoryRule[];
+  year: number;
+  leaves: LeaveRequest[];
+  adjustments: LeaveBalanceAdjustment[];
+  attendance: AttendanceRecord[];
+  overtime?: OvertimeRecord[];
+  holidayEvents?: HolidayEvent[];
+  policy: LeavePolicySettings;
+  joinDate?: string;
+  asOfDate?: string;
+}): LeaveBalanceSnapshot[] {
+  const {
+    rules,
+    year,
+    leaves,
+    adjustments,
+    attendance,
+    overtime = [],
+    holidayEvents = [],
+    policy,
+    joinDate,
+    asOfDate = `${year}-12-31`,
+  } = params;
+
+  const eligibleWorkedDaysForYear = countEligibleWorkedDaysForEarnedLeave({
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    joinDate,
+    asOfDate,
+    weeklyOffDay: policy.weekly_off_day,
+  });
+
+  return rules.map((rule) =>
+    computeLeaveBalanceForRule({
+      rule,
+      year,
+      leaves,
+      adjustments,
+      reservePendingBalance: policy.reserve_pending_balance,
+      eligibleWorkedDaysForYear,
+      joinDate,
+      asOfDate,
+    })
+  );
+}
+
+export type LeaveValidationErrorCode =
+  | 'invalid_date_range'
+  | 'reason_required'
+  | 'invalid_category'
+  | 'invalid_partial_day_range'
+  | 'overlapping_leave'
+  | 'attendance_conflict'
+  | 'insufficient_balance';
+
+export interface LeaveValidationResult {
+  valid: boolean;
+  errors: LeaveValidationErrorCode[];
+  warnings: LeaveValidationErrorCode[];
+  requestedDays: number;
+  availableBalance: number | null;
+  conflictingLeave?: LeaveRequest | null;
+  conflictingAttendance?: AttendanceRecord | null;
+}
+
+/**
+ * Validates a leave request before insert/update:
+ * - Invalid date ranges
+ * - Invalid/inactive category
+ * - Half-day selected across multi-day span
+ * - Overlapping applications (unless intentional overlap is allowed or complementary halves)
+ * - Conflict with normal Present attendance
+ * - Balance sufficiency (blocks or warns consistently; unpaid leave has no quota block)
+ */
+export function validateLeaveApplication(params: {
+  editingId?: string | null;
+  leaveType: LeaveType;
+  customCategoryId?: string | null;
+  startDate: string;
+  endDate: string;
+  dayPortion: LeaveDayPortion;
+  status: LeaveStatus;
+  reason: string;
+  rules: LeaveCategoryRule[];
+  balances: LeaveBalanceSnapshot[];
+  existingLeaves: LeaveRequest[];
+  attendance: AttendanceRecord[];
+  allowIntentionalOverlap?: boolean;
+}): LeaveValidationResult {
+  const {
+    editingId = null,
+    leaveType,
+    customCategoryId = null,
+    startDate,
+    endDate,
+    dayPortion,
+    status,
+    reason,
+    rules,
+    balances,
+    existingLeaves,
+    attendance,
+    allowIntentionalOverlap = false,
+  } = params;
+
+  const errors: LeaveValidationErrorCode[] = [];
+  const warnings: LeaveValidationErrorCode[] = [];
+
+  if (!isValidIsoDateString(startDate) || !isValidIsoDateString(endDate)) {
+    errors.push('invalid_date_range');
+  } else if (compareIsoDates(endDate, startDate) < 0) {
+    errors.push('invalid_date_range');
+  }
+
+  const inclusive = isValidIsoDateString(startDate) && isValidIsoDateString(endDate)
+    ? countInclusiveDays(startDate, endDate)
+    : 0;
+
+  if (!reason.trim()) {
+    errors.push('reason_required');
+  }
+
+  const matchedRule =
+    leaveType === 'custom'
+      ? rules.find((r) => r.id === customCategoryId && r.is_active)
+      : rules.find((r) => r.leave_type === leaveType && r.is_active);
+  if (!matchedRule) {
+    errors.push('invalid_category');
+  }
+
+  if (dayPortion !== 'full_day') {
+    if (inclusive > 1 || (matchedRule && !matchedRule.partial_day_allowed)) {
+      errors.push('invalid_partial_day_range');
+    }
+  }
+
+  const requestedDays =
+    inclusive <= 0 ? 0 : inclusive === 1 && dayPortion !== 'full_day' ? 0.5 : inclusive;
+
+  // Overlap check against active/pending leaves (ignore rejected, cancelled, draft, and self when editing)
+  let conflictingLeave: LeaveRequest | null = null;
+  if (!NON_DEDUCTING_LEAVE_STATUSES.has(status) && inclusive > 0) {
+    for (const lv of existingLeaves) {
+      if (editingId && lv.id === editingId) continue;
+      if (NON_DEDUCTING_LEAVE_STATUSES.has(lv.status)) continue;
+      const overlaps =
+        compareIsoDates(startDate, lv.end_date) <= 0 &&
+        compareIsoDates(endDate, lv.start_date) >= 0;
+      if (!overlaps) continue;
+
+      // Permit complementary half-days on the exact same single date (first_half + second_half)
+      const sameSingleDay =
+        inclusive === 1 &&
+        lv.start_date === startDate &&
+        lv.end_date === endDate &&
+        dayPortion !== 'full_day' &&
+        lv.day_portion &&
+        lv.day_portion !== 'full_day' &&
+        lv.day_portion !== dayPortion;
+      if (sameSingleDay) continue;
+
+      conflictingLeave = lv;
+      if (allowIntentionalOverlap) {
+        warnings.push('overlapping_leave');
+      } else {
+        errors.push('overlapping_leave');
+      }
+      break;
+    }
+  }
+
+  // Attendance conflict check: full-day approved/taken leave must not collide with normal Present attendance
+  let conflictingAttendance: AttendanceRecord | null = null;
+  if (
+    ACTIVE_LEAVE_STATUSES.has(status) &&
+    dayPortion === 'full_day' &&
+    inclusive > 0
+  ) {
+    const requestedDates = new Set(expandLeaveDates({ start_date: startDate, end_date: endDate }));
+    const hit = attendance.find(
+      (a) =>
+        requestedDates.has(a.date) &&
+        a.status !== 'absent' &&
+        !a.is_holiday_adjustment
+    );
+    if (hit) {
+      conflictingAttendance = hit;
+      errors.push('attendance_conflict');
+    }
+  }
+
+  // Balance sufficiency check (skip for unpaid/manual unlimited categories or non-deducting statuses)
+  let availableBalance: number | null = null;
+  if (
+    matchedRule &&
+    matchedRule.leave_type !== 'unpaid' &&
+    matchedRule.accrual_method !== 'manual' &&
+    matchedRule.accrual_method !== 'company_defined' &&
+    ACTIVE_LEAVE_STATUSES.has(status) &&
+    requestedDays > 0
+  ) {
+    const bal = balances.find((b) =>
+      leaveType === 'custom'
+        ? b.custom_category_id === customCategoryId
+        : b.leave_type === leaveType
+    );
+    if (bal) {
+      // When editing an existing active leave of the same type, restore its previous days for validation
+      let priorCredit = 0;
+      if (editingId) {
+        const prev = existingLeaves.find((l) => l.id === editingId);
+        if (prev && ACTIVE_LEAVE_STATUSES.has(prev.status) && prev.leave_type === leaveType) {
+          priorCredit = getLeaveRecordDayCount(prev);
+        }
+      }
+      availableBalance = round2(bal.remaining_balance + priorCredit);
+      if (requestedDays > availableBalance) {
+        warnings.push('insufficient_balance');
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    requestedDays,
+    availableBalance,
+    conflictingLeave,
+    conflictingAttendance,
+  };
+}
+
+/**
+ * Transitions a leave record cleanly to a new status, recording timestamped status history
+ * without creating duplicate history entries for idempotent updates.
+ */
+export function applyLeaveStatusTransition(params: {
+  record: LeaveRequest;
+  nextStatus: LeaveStatus;
+  note?: string;
+  nowIso?: string;
+}): LeaveRequest {
+  const { record, nextStatus, note, nowIso = new Date().toISOString() } = params;
+  const existingHistory = Array.isArray(record.status_history) ? record.status_history : [];
+  if (record.status === nextStatus) {
+    return record;
+  }
+  const nextHistory = [
+    ...existingHistory,
+    { status: nextStatus, changed_at: nowIso, ...(note ? { note: note.trim() } : {}) },
+  ];
+  return {
+    ...record,
+    status: nextStatus,
+    status_history: nextHistory,
+    updated_at: nowIso,
+    cancelled_at: nextStatus === 'cancelled' ? nowIso : record.cancelled_at ?? null,
+    cancelled_reason: nextStatus === 'cancelled' ? (note?.trim() ?? record.cancelled_reason ?? '') : record.cancelled_reason,
+  };
+}
+
+/**
+ * Validates a HolidayEvent before saving, preventing duplicate compensatory weekly holiday
+ * links for the same missed weekly off date.
+ */
+export function validateHolidayEvent(params: {
+  editingId?: string | null;
+  event: Omit<HolidayEvent, 'id' | 'user_id'>;
+  existingEvents: HolidayEvent[];
+}): { valid: boolean; error: 'invalid_date' | 'name_required' | 'duplicate_cwh_link' | 'same_linked_date' | null } {
+  const { editingId = null, event, existingEvents } = params;
+  if (!isValidIsoDateString(event.date)) {
+    return { valid: false, error: 'invalid_date' };
+  }
+  if (!event.name_en.trim() && !event.name_bn.trim()) {
+    return { valid: false, error: 'name_required' };
+  }
+  if (event.event_type === 'compensatory_weekly_holiday' && event.linked_duty_date) {
+    if (event.linked_duty_date === event.date) {
+      return { valid: false, error: 'same_linked_date' };
+    }
+    const duplicate = existingEvents.find(
+      (h) =>
+        h.id !== editingId &&
+        h.status !== 'cancelled' &&
+        h.event_type === 'compensatory_weekly_holiday' &&
+        h.linked_duty_date === event.linked_duty_date
+    );
+    if (duplicate) {
+      return { valid: false, error: 'duplicate_cwh_link' };
+    }
+  }
+  return { valid: true, error: null };
+}
+
+export type CalendarDayClassification =
+  | 'present'
+  | 'absent'
+  | 'weekly_off'
+  | 'government_holiday'
+  | 'factory_declared_holiday'
+  | 'festival_holiday'
+  | 'general_duty'
+  | 'overtime_only_duty'
+  | 'friday_duty_legacy'
+  | 'holiday_duty_legacy'
+  | 'alternative_holiday'
+  | 'compensatory_weekly_holiday'
+  | 'casual_leave'
+  | 'sick_leave'
+  | 'earned_leave'
+  | 'maternity_leave'
+  | 'unpaid_leave'
+  | 'custom_leave'
+  | 'none';
+
+/**
+ * Structured-data classifier for a calendar date across attendance, OT, Friday General Duty links,
+ * approved/taken leaves, and independent holiday events.
+ * Salary/attendance engines MUST rely on underlying structured records, never UI colors.
+ */
+export function classifyCalendarDay(params: {
+  isoDate: string;
+  att?: AttendanceRecord | null;
+  ot?: OvertimeRecord | null;
+  hasLinkedAltHoliday?: boolean;
+  leavesForDate?: LeaveRequest[];
+  holidayEventsForDate?: HolidayEvent[];
+  weeklyOffDay?: number;
+}): CalendarDayClassification {
+  const {
+    isoDate,
+    att,
+    ot,
+    hasLinkedAltHoliday = false,
+    leavesForDate = [],
+    holidayEventsForDate = [],
+    weeklyOffDay = DEFAULT_WEEKLY_OFF_DAY,
+  } = params;
+
+  const activeHolidays = holidayEventsForDate.filter((h) => h.status !== 'cancelled');
+  const activeLeaves = leavesForDate.filter((l) => ACTIVE_LEAVE_STATUSES.has(l.status));
+
+  if (att && isGeneralDutyRecord(att)) return 'general_duty';
+  if (isOvertimeOnlyDutyRecord(ot, att)) return 'overtime_only_duty';
+  if (att?.status === 'present') return 'present';
+  if (att?.status === 'absent') return 'absent';
+  if (att?.status === 'friday_duty') return 'friday_duty_legacy';
+  if (att?.status === 'holiday_duty') return 'holiday_duty_legacy';
+
+  if (hasLinkedAltHoliday) return 'alternative_holiday';
+
+  const compHoliday = activeHolidays.find((h) => h.event_type === 'compensatory_weekly_holiday');
+  if (compHoliday) return 'compensatory_weekly_holiday';
+
+  const altHolidayEvent = activeHolidays.find((h) => h.event_type === 'alternative_holiday');
+  if (altHolidayEvent) return 'alternative_holiday';
+
+  const govtHoliday = activeHolidays.find((h) => h.event_type === 'government_holiday');
+  if (govtHoliday) return 'government_holiday';
+
+  const festivalHoliday = activeHolidays.find((h) => h.event_type === 'festival_holiday');
+  if (festivalHoliday) return 'festival_holiday';
+
+  const factoryHoliday = activeHolidays.find((h) => h.event_type === 'factory_declared_holiday');
+  if (factoryHoliday) return 'factory_declared_holiday';
+
+  if (activeLeaves.length > 0) {
+    const lv = activeLeaves[0];
+    switch (lv.leave_type) {
+      case 'casual':
+        return 'casual_leave';
+      case 'sick':
+        return 'sick_leave';
+      case 'annual':
+        return 'earned_leave';
+      case 'maternity':
+        return 'maternity_leave';
+      case 'unpaid':
+        return 'unpaid_leave';
+      case 'festival_holiday':
+        return 'festival_holiday';
+      case 'compensatory_weekly_holiday':
+        return 'compensatory_weekly_holiday';
+      case 'custom':
+      default:
+        return 'custom_leave';
+    }
+  }
+
+  const weeklyOffOverride = activeHolidays.find((h) => h.event_type === 'weekly_off_override');
+  if (weeklyOffOverride) return 'weekly_off';
+
+  if (isConfiguredWeeklyOffDate(isoDate, weeklyOffDay)) return 'weekly_off';
+
+  return 'none';
+}
+
+export function getHolidayEventsByDateMap(holidayEvents: HolidayEvent[]): Map<string, HolidayEvent[]> {
+  const map = new Map<string, HolidayEvent[]>();
+  for (const h of holidayEvents) {
+    if (!h.date || h.status === 'cancelled') continue;
+    const arr = map.get(h.date) ?? [];
+    arr.push(h);
+    map.set(h.date, arr);
+  }
+  return map;
+}
+
+export function getLeavesByDateMap(
+  leaves: LeaveRequest[],
+  options?: { includePending?: boolean }
+): Map<string, LeaveRequest[]> {
+  const map = new Map<string, LeaveRequest[]>();
+  for (const lv of leaves) {
+    if (ACTIVE_LEAVE_STATUSES.has(lv.status) || (options?.includePending && lv.status === 'pending')) {
+      for (const d of expandLeaveDates(lv)) {
+        const arr = map.get(d) ?? [];
+        arr.push(lv);
+        map.set(d, arr);
+      }
+    }
+  }
+  return map;
+}
+
+export function getHolidayEventTypeBadgeColor(eventType: HolidayEventType): string {
+  switch (eventType) {
+    case 'government_holiday':
+      return '#090D0A';
+    case 'festival_holiday':
+      return '#D97706';
+    case 'factory_declared_holiday':
+      return '#4F46E5';
+    case 'compensatory_weekly_holiday':
+      return '#0891B2';
+    case 'alternative_holiday':
+      return '#9333EA';
+    case 'weekly_off_override':
+    default:
+      return '#64748B';
+  }
+}
+
+export function countFestivalHolidayDutiesInMonth(
+  attendance: AttendanceRecord[],
+  holidayEvents: HolidayEvent[],
+  monthYear: string
+): number {
+  const festivalDates = new Set(
+    holidayEvents
+      .filter(
+        (h) =>
+          h.status !== 'cancelled' &&
+          h.event_type === 'festival_holiday' &&
+          h.date.startsWith(monthYear)
+      )
+      .map((h) => h.date)
+  );
+  if (festivalDates.size === 0) return 0;
+  return attendance.filter(
+    (a) =>
+      a.date.startsWith(monthYear) &&
+      a.status !== 'absent' &&
+      !a.is_holiday_adjustment &&
+      festivalDates.has(a.date)
+  ).length;
+}
+
+export function getTodayYearSafe(): number {
+  return Number(getTodayIsoDate().slice(0, 4)) || new Date().getFullYear();
+}

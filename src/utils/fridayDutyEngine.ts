@@ -1,0 +1,427 @@
+import type {
+  AlternativeHolidayStatus,
+  AttendanceRecord,
+  LeaveRequest,
+  OvertimeRecord,
+} from '../types/rmg';
+import {
+  countInclusiveDays,
+  getTodayIsoDate,
+  isFridayIsoDate,
+  parseIsoDateParts,
+} from './dateHelpers';
+
+export const STANDARD_NORMAL_SHIFT_HOURS = 8;
+export const DEFAULT_GENERAL_DUTY_BREAK_MINUTES = 60;
+
+export interface TimeRangeResult {
+  hours: number;
+  rawMinutes: number;
+  netMinutes: number;
+  spansMidnight: boolean;
+  isValid: boolean;
+}
+
+export interface GeneralDutyTimeRangeResult {
+  totalSpanHours: number;
+  breakHours: number;
+  regularShiftHours: number;
+  otHours: number;
+  spansMidnight: boolean;
+  endsAfter8Pm: boolean;
+  endsAfterMidnight: boolean;
+  isValid: boolean;
+}
+
+export interface AlternativeHolidayLink {
+  workDate: string;
+  holidayDate: string;
+  status: AlternativeHolidayStatus;
+  reason: string;
+  sourceRecord: AttendanceRecord;
+}
+
+export type GeneralDutyValidationError =
+  | 'missing_alternative_holiday'
+  | 'invalid_alternative_holiday'
+  | 'same_date_not_allowed';
+
+export interface GeneralDutyValidationResult {
+  valid: boolean;
+  errors: GeneralDutyValidationError[];
+  holidayConflictWith?: AttendanceRecord | null;
+  existingWorkAttendance?: AttendanceRecord | null;
+  existingWorkOvertime?: OvertimeRecord | null;
+  requiresTypeSwitchConfirmation: boolean;
+}
+
+export function roundHours(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+export function isValidIsoDateString(value: string | null | undefined): value is string {
+  if (!value || typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  return parseIsoDateParts(trimmed) !== null;
+}
+
+/**
+ * Checks whether a date is a factory weekly off (Friday by default in Bangladesh RMG).
+ */
+export function isWeeklyOffDate(isoDate: string, weeklyOffWeekday: number = 5): boolean {
+  if (weeklyOffWeekday === 5) return isFridayIsoDate(isoDate);
+  const parts = parseIsoDateParts(isoDate);
+  if (!parts) return false;
+  const safeDay =
+    Number.isInteger(weeklyOffWeekday) && weeklyOffWeekday >= 0 && weeklyOffWeekday <= 6
+      ? weeklyOffWeekday
+      : 5;
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay() === safeDay;
+}
+
+/**
+ * Determines whether Step 1 should expand directly into the Friday duty classification
+ * choices (General Duty / Overtime Duty) or show the Weekly Off entry card first.
+ */
+export function resolveInitialFridayMenuExpanded(params: {
+  isoDate: string;
+  entrySource?: 'calendar' | 'daily_log';
+  existingAttendance?: AttendanceRecord | null;
+  existingOvertime?: OvertimeRecord | null;
+  weeklyOffWeekday?: number;
+}): boolean {
+  if (!isWeeklyOffDate(params.isoDate, params.weeklyOffWeekday ?? 5)) return false;
+  if (params.entrySource === 'calendar') return true;
+  if (isGeneralDutyRecord(params.existingAttendance)) return true;
+  if (isOvertimeOnlyDutyRecord(params.existingOvertime, params.existingAttendance)) return true;
+  if (params.existingAttendance?.status === 'friday_duty') return true;
+  return false;
+}
+
+/**
+ * True when an AttendanceRecord represents a Friday General Duty
+ * (either explicitly marked duty_type === 'general_duty' OR has an alternative_holiday_date link).
+ * Legacy `status: 'friday_duty'` records without `duty_type` / `alternative_holiday_date` return false
+ * so historical calculations stay 100% preserved.
+ */
+export function isGeneralDutyRecord(att?: AttendanceRecord | null): boolean {
+  if (!att) return false;
+  if (att.status === 'absent') return false;
+  if (att.duty_type === 'general_duty') return true;
+  if (att.status === 'friday_duty' && isValidIsoDateString(att.alternative_holiday_date)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * True when an AttendanceRecord is a legacy/unlinked Friday duty or Govt Holiday duty
+ * (eligible for legacy extra Basic/30 day share when not marked as holiday adjustment).
+ */
+export function isExtraWageHolidayDutyRecord(att?: AttendanceRecord | null): boolean {
+  if (!att) return false;
+  if (att.is_holiday_adjustment) return false;
+  if (isGeneralDutyRecord(att)) return false;
+  return att.status === 'friday_duty' || att.status === 'holiday_duty';
+}
+
+/**
+ * True when a day's OvertimeRecord represents Friday/Weekly-off Overtime-Only Duty
+ * (no normal working-day attendance should be created or counted).
+ */
+export function isOvertimeOnlyDutyRecord(
+  ot?: OvertimeRecord | null,
+  att?: AttendanceRecord | null
+): boolean {
+  if (!ot) return false;
+  if (att && att.status !== 'absent') return false;
+  if (ot.duty_type === 'overtime_duty') return true;
+  return !att && ot.hours > 0;
+}
+
+export function parseHHMMToMinutes(timeStr: string | null | undefined): number | null {
+  if (!timeStr || typeof timeStr !== 'string') return null;
+  const match = /^(\d{2}):(\d{2})$/.exec(timeStr.trim());
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return hh * 60 + mm;
+}
+
+/**
+ * Calculates elapsed work hours from Start Time to End Time minus optional break (minutes).
+ * Supports overnight shifts where endTime is earlier on the clock than startTime (e.g. 22:00 -> 02:00 = 4h).
+ */
+export function calculateTimeRangeDuration(params: {
+  startTime: string;
+  endTime: string;
+  breakMinutes?: number;
+}): TimeRangeResult {
+  const startMin = parseHHMMToMinutes(params.startTime);
+  const endMinRaw = parseHHMMToMinutes(params.endTime);
+
+  if (startMin === null || endMinRaw === null) {
+    return {
+      hours: 0,
+      rawMinutes: 0,
+      netMinutes: 0,
+      spansMidnight: false,
+      isValid: false,
+    };
+  }
+
+  let endMin = endMinRaw;
+  let spansMidnight = false;
+  if (endMin < startMin) {
+    endMin += 24 * 60;
+    spansMidnight = true;
+  }
+
+  const rawMinutes = endMin - startMin;
+  const safeBreak = Math.max(0, Math.min(rawMinutes, Math.round(Number(params.breakMinutes) || 0)));
+  const netMinutes = Math.max(0, rawMinutes - safeBreak);
+  const hours = Math.min(16, roundHours(netMinutes / 60));
+
+  return {
+    hours,
+    rawMinutes,
+    netMinutes,
+    spansMidnight,
+    isValid: true,
+  };
+}
+
+/**
+ * Calculates additional overtime hours on a General Duty shift from full-shift Start/End Time.
+ * Example: 08:00 - 22:00 (14h span) with 60m break and 8h regular shift = 5.0h OT (matches 17:00 -> 22:00).
+ * With 0m break = 6.0h OT.
+ */
+export function calculateGeneralDutyOtFromTimeRange(params: {
+  startTime: string;
+  endTime: string;
+  breakMinutes?: number;
+  regularShiftHours?: number;
+}): GeneralDutyTimeRangeResult {
+  const startMin = parseHHMMToMinutes(params.startTime);
+  const endMinRaw = parseHHMMToMinutes(params.endTime);
+
+  if (startMin === null || endMinRaw === null) {
+    return {
+      totalSpanHours: 0,
+      breakHours: 0,
+      regularShiftHours: STANDARD_NORMAL_SHIFT_HOURS,
+      otHours: 0,
+      spansMidnight: false,
+      endsAfter8Pm: false,
+      endsAfterMidnight: false,
+      isValid: false,
+    };
+  }
+
+  let endMin = endMinRaw;
+  let spansMidnight = false;
+  if (endMin < startMin) {
+    endMin += 24 * 60;
+    spansMidnight = true;
+  }
+
+  const rawMinutes = endMin - startMin;
+  const safeBreakMin = Math.max(0, Math.min(rawMinutes, Math.round(Number(params.breakMinutes) || 0)));
+  const regularHours =
+    typeof params.regularShiftHours === 'number' &&
+    Number.isFinite(params.regularShiftHours) &&
+    params.regularShiftHours > 0
+      ? params.regularShiftHours
+      : STANDARD_NORMAL_SHIFT_HOURS;
+  const regularMinutes = Math.round(regularHours * 60);
+
+  const workedMinutes = Math.max(0, rawMinutes - safeBreakMin);
+  const otMinutes = Math.max(0, workedMinutes - regularMinutes);
+  const otHours = Math.min(16, roundHours(otMinutes / 60));
+
+  const endsAfterMidnight = spansMidnight || endMin >= 24 * 60;
+  const endsAfter8Pm = endMin >= 20 * 60 || otHours >= 3;
+
+  return {
+    totalSpanHours: roundHours(rawMinutes / 60),
+    breakHours: roundHours(safeBreakMin / 60),
+    regularShiftHours: regularHours,
+    otHours,
+    spansMidnight,
+    endsAfter8Pm,
+    endsAfterMidnight,
+    isValid: true,
+  };
+}
+
+/**
+ * Determines whether a linked alternative holiday date is already taken or upcoming/scheduled.
+ */
+export function resolveAlternativeHolidayStatus(
+  alternativeHolidayDate: string,
+  todayIso: string = getTodayIsoDate()
+): AlternativeHolidayStatus {
+  if (!isValidIsoDateString(alternativeHolidayDate)) return 'scheduled';
+  return alternativeHolidayDate > todayIso ? 'scheduled' : 'taken';
+}
+
+/**
+ * Builds bidirectional lookup maps between General Duty work dates and their linked Alternative Holiday dates.
+ */
+export function buildAlternativeHolidayLinks(
+  attendance: AttendanceRecord[],
+  todayIso: string = getTodayIsoDate()
+): {
+  links: AlternativeHolidayLink[];
+  byHolidayDate: Map<string, AlternativeHolidayLink>;
+  byWorkDate: Map<string, AlternativeHolidayLink>;
+  scheduledCount: number;
+  takenCount: number;
+} {
+  const links: AlternativeHolidayLink[] = [];
+  const byHolidayDate = new Map<string, AlternativeHolidayLink>();
+  const byWorkDate = new Map<string, AlternativeHolidayLink>();
+  let scheduledCount = 0;
+  let takenCount = 0;
+
+  for (const att of attendance) {
+    if (!isGeneralDutyRecord(att)) continue;
+    const holidayDate = att.alternative_holiday_date;
+    if (!isValidIsoDateString(holidayDate)) continue;
+
+    const status = resolveAlternativeHolidayStatus(holidayDate, todayIso);
+    const link: AlternativeHolidayLink = {
+      workDate: att.date,
+      holidayDate,
+      status,
+      reason: att.holiday_reason?.trim() || att.note?.trim() || '',
+      sourceRecord: att,
+    };
+
+    links.push(link);
+    byHolidayDate.set(holidayDate, link);
+    byWorkDate.set(att.date, link);
+
+    if (status === 'scheduled') {
+      scheduledCount += 1;
+    } else {
+      takenCount += 1;
+    }
+  }
+
+  return {
+    links,
+    byHolidayDate,
+    byWorkDate,
+    scheduledCount,
+    takenCount,
+  };
+}
+
+/**
+ * Validates General Duty entry & detects duplicate work-date or alternative-holiday conflicts.
+ */
+export function validateGeneralDutyInput(params: {
+  workDate: string;
+  alternativeHolidayDate: string;
+  attendance: AttendanceRecord[];
+  overtime: OvertimeRecord[];
+}): GeneralDutyValidationResult {
+  const { workDate, alternativeHolidayDate, attendance, overtime } = params;
+  const errors: GeneralDutyValidationError[] = [];
+
+  const trimmedAlt = (alternativeHolidayDate ?? '').trim();
+  if (!trimmedAlt) {
+    errors.push('missing_alternative_holiday');
+  } else if (!isValidIsoDateString(trimmedAlt)) {
+    errors.push('invalid_alternative_holiday');
+  } else if (trimmedAlt === workDate) {
+    errors.push('same_date_not_allowed');
+  }
+
+  const holidayConflictWith = trimmedAlt
+    ? attendance.find(
+        (a) =>
+          a.date !== workDate &&
+          isGeneralDutyRecord(a) &&
+          a.alternative_holiday_date === trimmedAlt
+      ) ?? null
+    : null;
+
+  const existingWorkAttendance = attendance.find((a) => a.date === workDate) ?? null;
+  const existingWorkOvertime = overtime.find((o) => o.date === workDate) ?? null;
+
+  const requiresTypeSwitchConfirmation = Boolean(
+    existingWorkOvertime?.duty_type === 'overtime_duty' ||
+      (!existingWorkAttendance && existingWorkOvertime && existingWorkOvertime.hours > 0)
+  );
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    holidayConflictWith,
+    existingWorkAttendance,
+    existingWorkOvertime,
+    requiresTypeSwitchConfirmation,
+  };
+}
+
+/**
+ * Checks whether switching to Friday Overtime Duty requires confirmation because
+ * an existing attendance/general-duty record exists on that date.
+ */
+export function checkOvertimeDutyConflict(params: {
+  workDate: string;
+  attendance: AttendanceRecord[];
+  overtime: OvertimeRecord[];
+}): {
+  existingAttendance: AttendanceRecord | null;
+  existingOvertime: OvertimeRecord | null;
+  hasExistingGeneralOrAttendance: boolean;
+} {
+  const existingAttendance = params.attendance.find((a) => a.date === params.workDate) ?? null;
+  const existingOvertime = params.overtime.find((o) => o.date === params.workDate) ?? null;
+  return {
+    existingAttendance,
+    existingOvertime,
+    hasExistingGeneralOrAttendance: Boolean(existingAttendance),
+  };
+}
+
+/**
+ * Computes active (approved/taken/partially_taken) leave dates within a specific YYYY-MM month
+ * for calendar display/neutral separation. Excludes draft, pending, rejected, and cancelled.
+ */
+export function buildApprovedLeaveDateSet(
+  leaves: LeaveRequest[],
+  monthYear?: string,
+  options?: { paidOnly?: boolean; unpaidOnly?: boolean }
+): Set<string> {
+  const result = new Set<string>();
+  for (const lv of leaves) {
+    if (lv.status !== 'approved' && lv.status !== 'taken' && lv.status !== 'partially_taken') {
+      continue;
+    }
+    if (options?.paidOnly && lv.leave_type === 'unpaid') continue;
+    if (options?.unpaidOnly && lv.leave_type !== 'unpaid') continue;
+    const count = countInclusiveDays(lv.start_date, lv.end_date);
+    if (count <= 0 || count > 366) continue;
+    const startParts = parseIsoDateParts(lv.start_date);
+    if (!startParts) continue;
+    for (let i = 0; i < count; i++) {
+      const dt = new Date(Date.UTC(startParts.year, startParts.month - 1, startParts.day + i));
+      const iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        dt.getUTCDate()
+      ).padStart(2, '0')}`;
+      if (!monthYear || iso.startsWith(monthYear)) {
+        result.add(iso);
+      }
+    }
+  }
+  return result;
+}

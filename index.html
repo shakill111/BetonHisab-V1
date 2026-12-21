@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>BetonHisab — RMG Worker Companion</title>
+    <meta name="description" content="Bangladesh garment worker companion PWA for 2023 minimum wage tracking, 208-hour overtime calculation, attendance, leaves, and pay slips." />
+    <meta property="og:title" content="BetonHisab — RMG Worker Companion" />
+    <meta property="og:description" content="Bangladesh garment worker companion PWA for 2023 minimum wage tracking, 208-hour overtime calculation, attendance, leaves, and pay slips." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0B0D0E" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="BetonHisab" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var pref =
+            localStorage.getItem('betonhisab_theme_pref_v1') ||
+            localStorage.getItem('shromikmate_theme_pref_v1') ||
+            'dark';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = pref === 'dark' || (pref === 'system' && prefersDark);
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', isDark ? '#090D0A' : '#F7F9F4');
+        } catch (e) {}
+        try {
+          window.__pwaInstallPrompt = null;
+          window.__pwaAppInstalled = false;
+          window.addEventListener('beforeinstallprompt', function (e) {
+            e.preventDefault();
+            window.__pwaInstallPrompt = e;
+          });
+          window.addEventListener('appinstalled', function () {
+            window.__pwaAppInstalled = true;
+            window.__pwaInstallPrompt = null;
+          });
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      .bh-boot-splash {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background-color: #F7F9F4;
+        color: #090D0A;
+        font-family: "Plus Jakarta Sans", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+      }
+      html.dark .bh-boot-splash {
+        background-color: #090D0A;
+        color: #FFFFFF;
+      }
+      .bh-boot-stage {
+        position: relative;
+        width: 112px;
+        height: 112px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .bh-boot-glow {
+        position: absolute;
+        inset: 16px;
+        border-radius: 9999px;
+        background: rgba(184, 255, 53, 0.24);
+        filter: blur(20px);
+      }
+      html.dark .bh-boot-glow {
+        background: rgba(184, 255, 53, 0.28);
+      }
+      .bh-boot-ring-1 {
+        position: absolute;
+        inset: 4px;
+        border-radius: 9999px;
+        border: 2.5px solid transparent;
+        border-top-color: #75E900;
+        border-right-color: rgba(184, 255, 53, 0.75);
+        animation: bhBootOrbit 1.15s linear infinite;
+        will-change: transform;
+      }
+      html.dark .bh-boot-ring-1 {
+        border-top-color: #B8FF35;
+        border-right-color: rgba(184, 255, 53, 0.65);
+      }
+      .bh-boot-ring-2 {
+        position: absolute;
+        inset: 12px;
+        border-radius: 9999px;
+        border: 1.5px solid transparent;
+        border-bottom-color: rgba(117, 233, 0, 0.55);
+        border-left-color: rgba(184, 255, 53, 0.4);
+        animation: bhBootOrbit 2.2s linear infinite reverse;
+        will-change: transform;
+      }
+      html.dark .bh-boot-ring-2 {
+        border-bottom-color: rgba(184, 255, 53, 0.45);
+        border-left-color: rgba(184, 255, 53, 0.25);
+      }
+      .bh-boot-logo-wrap {
+        position: relative;
+        z-index: 1;
+        animation: bhBootBreathe 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+        will-change: transform;
+      }
+      .bh-boot-logo {
+        width: 64px;
+        height: 64px;
+        display: block;
+        object-fit: contain;
+        filter: drop-shadow(0 2px 6px rgba(11, 13, 14, 0.38));
+      }
+      html.dark .bh-boot-logo {
+        filter: drop-shadow(0 0 14px rgba(57, 255, 20, 0.45));
+      }
+      .bh-boot-wordmark {
+        margin-top: 16px;
+        font-size: 20px;
+        line-height: 28px;
+        font-weight: 800;
+        letter-spacing: -0.025em;
+      }
+      .bh-boot-accent {
+        color: #52C400;
+      }
+      html.dark .bh-boot-accent {
+        color: #B8FF35;
+      }
+      .bh-boot-track {
+        margin-top: 12px;
+        width: 128px;
+        height: 3px;
+        overflow: hidden;
+        border-radius: 9999px;
+        background-color: #E1E8D9;
+      }
+      html.dark .bh-boot-track {
+        background-color: #28312A;
+      }
+      .bh-boot-beam {
+        height: 100%;
+        width: 56px;
+        border-radius: 9999px;
+        background: linear-gradient(90deg, transparent, #75E900, transparent);
+        animation: bhBootShimmer 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        will-change: transform;
+      }
+      html.dark .bh-boot-beam {
+        background: linear-gradient(90deg, transparent, #B8FF35, transparent);
+      }
+      @keyframes bhBootOrbit {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+      @keyframes bhBootBreathe {
+        0%, 100% { transform: translate3d(0, 1px, 0) scale(0.97); }
+        50% { transform: translate3d(0, -3px, 0) scale(1.04); }
+      }
+      @keyframes bhBootShimmer {
+        0% { transform: translate3d(-120%, 0, 0); }
+        100% { transform: translate3d(260%, 0, 0); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .bh-boot-ring-1, .bh-boot-ring-2, .bh-boot-logo-wrap, .bh-boot-beam {
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="bh-boot-splash" role="status" aria-busy="true" aria-label="Loading BetonHisab">
+        <div class="bh-boot-stage">
+          <span class="bh-boot-glow" aria-hidden="true"></span>
+          <span class="bh-boot-ring-1" aria-hidden="true"></span>
+          <span class="bh-boot-ring-2" aria-hidden="true"></span>
+          <div class="bh-boot-logo-wrap">
+            <img class="bh-boot-logo" src="/brand-logo.png" alt="BetonHisab logo" width="64" height="64" decoding="async" />
+          </div>
+        </div>
+        <div class="bh-boot-wordmark">
+          <span>Beton</span><span class="bh-boot-accent">Hisab</span>
+        </div>
+        <div class="bh-boot-track" aria-hidden="true">
+          <div class="bh-boot-beam"></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

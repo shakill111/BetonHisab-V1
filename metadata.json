@@ -1,0 +1,8 @@
+{
+  "name": "Remix BetonHisab v1",
+  "description": "Imported from GitHub: shakill111/Salary-Management-2-BraveBro-NEON-GREEN",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
