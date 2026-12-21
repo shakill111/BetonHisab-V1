@@ -319,6 +319,10 @@ function loadInitialState(): InitialLoadResult {
 
       if (migration.status === 'migration_failed_source_kept') {
         console.warn('Demo session migration to sessionStorage failed; legacy localStorage copy preserved.');
+      } else if (migration.status === 'migrated_preserved' && !migration.sourceCleared) {
+        console.warn(
+          'Demo session migrated to sessionStorage, but legacy localStorage cleanup did not complete; sessionStorage remains authoritative.'
+        );
       }
 
       return {
@@ -353,15 +357,25 @@ function loadInitialState(): InitialLoadResult {
 
     // Delete legacy key only after non-demo state has been safely handled/scrubbed.
     if (rawLegacy !== null && localStore) {
-      if (!rawCurrent) {
-        localStore.setItem(
-          STORAGE_KEY,
-          JSON.stringify(
-            sanitizedUser ? stripSensitiveFieldsForStorage(hydrated) : buildCleanSignedOutState(hydrated)
-          )
-        );
+      try {
+        if (!rawCurrent) {
+          localStore.setItem(
+            STORAGE_KEY,
+            JSON.stringify(
+              sanitizedUser ? stripSensitiveFieldsForStorage(hydrated) : buildCleanSignedOutState(hydrated)
+            )
+          );
+        }
+        localStore.removeItem(LEGACY_STORAGE_KEY);
+      } catch {
+        if (rawCurrent) {
+          try {
+            localStore.removeItem(LEGACY_STORAGE_KEY);
+          } catch {
+            // Storage unavailable/read-only
+          }
+        }
       }
-      localStore.removeItem(LEGACY_STORAGE_KEY);
     }
 
     // Never keep leftover real-user profile/records cached while signed out
@@ -928,7 +942,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const { data: authSub } = sb.auth.onAuthStateChange(async (event, session) => {
       if (!active) return;
       if (event === 'SIGNED_OUT') {
-        if (!demoTransitionRef.current!.shouldHandleSupabaseSignedOut(stateRef.current.user?.id)) {
+        if (
+          !demoTransitionRef.current!.shouldHandleSupabaseSignedOut(
+            stateRef.current.user?.id,
+            authEpochRef.current
+          )
+        ) {
           return;
         }
         authEpochRef.current += 1;
@@ -940,8 +959,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (session?.user) {
         const prevUserId = stateRef.current.user?.id;
-        // Switching from Demo or another account starts a new epoch to discard stale async results.
-        if (prevUserId !== session.user.id) {
+        // Ignore background token refresh/initial session for a user actively leaving for Demo Mode,
+        // so it cannot share the Demo epoch and hydrate over the newly committed Demo state.
+        if (
+          demoTransitionRef.current!.isIntentionalDemoSignOut() &&
+          prevUserId === session.user.id &&
+          event !== 'SIGNED_IN'
+        ) {
+          return;
+        }
+        // Switching from Demo/another account or a fresh SIGNED_IN starts a new epoch
+        // and aborts any in-flight or pending Demo transition.
+        if (
+          prevUserId !== session.user.id ||
+          (demoTransitionRef.current!.isIntentionalDemoSignOut() && event === 'SIGNED_IN')
+        ) {
           authEpochRef.current += 1;
           demoTransitionRef.current!.abortDemoEntry();
           if (isDemoUserId(prevUserId)) {
@@ -993,6 +1025,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       getEpoch: () => authEpochRef.current,
       incrementEpoch: () => ++authEpochRef.current,
       controller,
+      sourceUserId: stateRef.current.user?.id ?? null,
       supabaseReady: Boolean(isSupabaseConfigured && supabase),
       hasActiveSession: async () => {
         if (!supabase) return false;
@@ -1012,9 +1045,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pendingProfileSyncUidRef.current = null;
         profileMutationSeqRef.current += 1;
       },
-      onCommitDemoState: () => {
+      onCommitDemoState: (transitionEpoch) => {
         clearDemoSettlementPrefs();
         setState((prev) => {
+          if (!isFreshAuthEpoch(transitionEpoch, authEpochRef.current)) {
+            return prev;
+          }
           const cleanBase = buildCleanSignedOutState(prev);
           const nextState = buildDemoSessionState(
             cleanBase,
@@ -1035,10 +1071,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return nextState;
         });
       },
-      onClearPrivateStateOnFailure: () => {
+      onClearPrivateStateOnFailure: (transitionEpoch) => {
         clearDemoSessionState(getSafeSessionStorage());
         clearDemoSettlementPrefs();
         setState((prev) => {
+          if (!isFreshAuthEpoch(transitionEpoch, authEpochRef.current)) {
+            return prev;
+          }
           const clean = buildCleanSignedOutState(prev);
           stateRef.current = clean;
           try {

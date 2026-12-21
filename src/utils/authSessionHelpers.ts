@@ -374,7 +374,94 @@ export interface LegacyDemoMigrationResult {
   state: PersistedAppState | null;
   legacyPasswordRemoved: boolean;
   sourceCleared: boolean;
+  legacyRemoved: boolean;
+  appStateCleaned: boolean;
   usedFreshSeed: boolean;
+  reusedExistingSession: boolean;
+}
+
+interface LegacyCleanupStatus {
+  legacyRemoved: boolean;
+  appStateCleaned: boolean;
+  sourceCleared: boolean;
+}
+
+/**
+ * Reads an already-migrated, valid Demo snapshot from sessionStorage without
+ * mutating or clearing storage. Returns null when absent or invalid/corrupted.
+ */
+function readValidDemoSessionIfPresent(
+  sessionStore: StorageLike | null | undefined,
+  fallbackBase: PersistedAppState,
+  language: LanguagePref,
+  monthYear: string,
+  todayIso: string
+): PersistedAppState | null {
+  if (!sessionStore) return null;
+  let raw: string | null = null;
+  try {
+    raw = sessionStore.getItem(DEMO_SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidDemoSnapshot(parsed)) return null;
+    return sanitizeDemoSnapshot(parsed, fallbackBase, language, monthYear, todayIso);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cleans up legacy localStorage keys strictly AFTER sessionStorage holds the
+ * authoritative Demo snapshot. If writing the clean signed-out state to
+ * `appStateKey` fails (e.g., quota error), falls back to removing `appStateKey`
+ * so stale Demo or legacy data cannot be accidentally restored on next startup.
+ * Reports exact per-step cleanup success honestly.
+ */
+function cleanupLegacyLocalStorageAfterMigration(params: {
+  localStore: StorageLike | null | undefined;
+  appStateKey: string;
+  legacyStorageKey: string;
+  cleanSignedOut: PersistedAppState;
+}): LegacyCleanupStatus {
+  const { localStore, appStateKey, legacyStorageKey, cleanSignedOut } = params;
+  if (!localStore) {
+    return {
+      legacyRemoved: false,
+      appStateCleaned: false,
+      sourceCleared: false,
+    };
+  }
+
+  let legacyRemoved = false;
+  try {
+    localStore.removeItem(legacyStorageKey);
+    legacyRemoved = true;
+  } catch {
+    legacyRemoved = false;
+  }
+
+  let appStateCleaned = false;
+  try {
+    localStore.setItem(appStateKey, JSON.stringify(stripSensitiveFieldsForStorage(cleanSignedOut)));
+    appStateCleaned = true;
+  } catch {
+    try {
+      localStore.removeItem(appStateKey);
+      appStateCleaned = true;
+    } catch {
+      appStateCleaned = false;
+    }
+  }
+
+  return {
+    legacyRemoved,
+    appStateCleaned,
+    sourceCleared: legacyRemoved && appStateCleaned,
+  };
 }
 
 /**
@@ -386,7 +473,10 @@ export interface LegacyDemoMigrationResult {
  * - Rejects real-user or mismatched-identity payloads (never copies real data into Demo).
  * - Strips all password/token fields recursively before persisting.
  * - Clears legacy localStorage state ONLY after sessionStorage write succeeds.
- * - If storage write fails, keeps the original localStorage copy untouched and reports failure.
+ * - On retry after a prior cleanup failure, preserves the authoritative sessionStorage Demo snapshot
+ *   instead of overwriting it with stale localStorage data.
+ * - If writing the clean signed-out state fails, falls back to removing `appStateKey`.
+ * - Never claims cleanup succeeded when storage removal/write failed.
  */
 export function migrateLegacyDemoFromLocalStorage(params: {
   rawJson: string | null;
@@ -418,64 +508,63 @@ export function migrateLegacyDemoFromLocalStorage(params: {
       state: null,
       legacyPasswordRemoved: false,
       sourceCleared: false,
+      legacyRemoved: false,
+      appStateCleaned: false,
       usedFreshSeed: false,
+      reusedExistingSession: false,
     };
   }
+
+  const recoverToFreshSeed = (
+    legacyPasswordRemoved: boolean,
+    preservedAccounts: LocalRegisteredAccount[]
+  ): LegacyDemoMigrationResult => {
+    const existingDemo = readValidDemoSessionIfPresent(
+      sessionStore,
+      fallbackBase,
+      language,
+      monthYear,
+      todayIso
+    );
+    const targetDemo =
+      existingDemo ?? buildDemoSessionState(fallbackBase, language, monthYear, todayIso);
+    const saved = existingDemo ? true : saveDemoSessionState(sessionStore, targetDemo);
+    const cleanSignedOut: PersistedAppState = {
+      ...buildCleanSignedOutState(fallbackBase),
+      registeredAccounts: preservedAccounts,
+    };
+    const cleanup: LegacyCleanupStatus = saved
+      ? cleanupLegacyLocalStorageAfterMigration({
+          localStore,
+          appStateKey,
+          legacyStorageKey,
+          cleanSignedOut,
+        })
+      : { legacyRemoved: false, appStateCleaned: false, sourceCleared: false };
+
+    return {
+      status: existingDemo ? 'migrated_preserved' : 'recovered_fresh_seed',
+      state: targetDemo,
+      legacyPasswordRemoved,
+      sourceCleared: cleanup.sourceCleared,
+      legacyRemoved: cleanup.legacyRemoved,
+      appStateCleaned: cleanup.appStateCleaned,
+      usedFreshSeed: !existingDemo,
+      reusedExistingSession: Boolean(existingDemo),
+    };
+  };
 
   let parsedValue: unknown = params.parsed;
   if (parsedValue === undefined) {
     try {
       parsedValue = JSON.parse(rawJson as string);
     } catch {
-      // Corrupted JSON — safely recover to a fresh Demo seed without trusting corrupted bytes.
-      const freshDemo = buildDemoSessionState(fallbackBase, language, monthYear, todayIso);
-      const saved = saveDemoSessionState(sessionStore, freshDemo);
-      let sourceCleared = false;
-      if (saved && localStore) {
-        try {
-          localStore.removeItem(legacyStorageKey);
-          localStore.setItem(
-            appStateKey,
-            JSON.stringify(stripSensitiveFieldsForStorage(buildCleanSignedOutState(fallbackBase)))
-          );
-          sourceCleared = true;
-        } catch {
-          sourceCleared = false;
-        }
-      }
-      return {
-        status: 'recovered_fresh_seed',
-        state: freshDemo,
-        legacyPasswordRemoved: false,
-        sourceCleared,
-        usedFreshSeed: true,
-      };
+      return recoverToFreshSeed(false, []);
     }
   }
 
   if (!parsedValue || typeof parsedValue !== 'object') {
-    const freshDemo = buildDemoSessionState(fallbackBase, language, monthYear, todayIso);
-    const saved = saveDemoSessionState(sessionStore, freshDemo);
-    let sourceCleared = false;
-    if (saved && localStore) {
-      try {
-        localStore.removeItem(legacyStorageKey);
-        localStore.setItem(
-          appStateKey,
-          JSON.stringify(stripSensitiveFieldsForStorage(buildCleanSignedOutState(fallbackBase)))
-        );
-        sourceCleared = true;
-      } catch {
-        sourceCleared = false;
-      }
-    }
-    return {
-      status: 'recovered_fresh_seed',
-      state: freshDemo,
-      legacyPasswordRemoved: false,
-      sourceCleared,
-      usedFreshSeed: true,
-    };
+    return recoverToFreshSeed(false, []);
   }
 
   const candidate = parsedValue as Record<string, unknown>;
@@ -489,38 +578,51 @@ export function migrateLegacyDemoFromLocalStorage(params: {
       state: null,
       legacyPasswordRemoved: false,
       sourceCleared: false,
+      legacyRemoved: false,
+      appStateCleaned: false,
       usedFreshSeed: false,
+      reusedExistingSession: false,
     };
   }
 
   const scrubResult = scrubLegacyAccountCredentials(candidate.registeredAccounts);
   const legacyPasswordRemoved = scrubResult.affectedNonDemoEmails.length > 0;
 
+  // Retry path: if sessionStorage already holds a valid authoritative Demo snapshot
+  // (e.g., previous startup migrated successfully but localStorage cleanup failed),
+  // keep the authoritative sessionStorage data and only retry localStorage cleanup.
+  const existingSessionDemo = readValidDemoSessionIfPresent(
+    sessionStore,
+    fallbackBase,
+    language,
+    monthYear,
+    todayIso
+  );
+  if (existingSessionDemo) {
+    const cleanup = cleanupLegacyLocalStorageAfterMigration({
+      localStore,
+      appStateKey,
+      legacyStorageKey,
+      cleanSignedOut: {
+        ...buildCleanSignedOutState(fallbackBase),
+        registeredAccounts: scrubResult.accounts,
+      },
+    });
+    return {
+      status: 'migrated_preserved',
+      state: existingSessionDemo,
+      legacyPasswordRemoved,
+      sourceCleared: cleanup.sourceCleared,
+      legacyRemoved: cleanup.legacyRemoved,
+      appStateCleaned: cleanup.appStateCleaned,
+      usedFreshSeed: false,
+      reusedExistingSession: true,
+    };
+  }
+
   // Identity claims Demo Mode, so validate profile identity & structure strictly before preserving.
   if (!isValidDemoSnapshot(parsedValue)) {
-    const freshDemo = buildDemoSessionState(fallbackBase, language, monthYear, todayIso);
-    const saved = saveDemoSessionState(sessionStore, freshDemo);
-    let sourceCleared = false;
-    if (saved && localStore) {
-      try {
-        localStore.removeItem(legacyStorageKey);
-        const cleanSignedOut = stripSensitiveFieldsForStorage({
-          ...buildCleanSignedOutState(fallbackBase),
-          registeredAccounts: scrubResult.accounts,
-        });
-        localStore.setItem(appStateKey, JSON.stringify(cleanSignedOut));
-        sourceCleared = true;
-      } catch {
-        sourceCleared = false;
-      }
-    }
-    return {
-      status: 'recovered_fresh_seed',
-      state: freshDemo,
-      legacyPasswordRemoved,
-      sourceCleared,
-      usedFreshSeed: true,
-    };
+    return recoverToFreshSeed(legacyPasswordRemoved, scrubResult.accounts);
   }
 
   const preservedDemo = sanitizeDemoSnapshot(
@@ -539,31 +641,32 @@ export function migrateLegacyDemoFromLocalStorage(params: {
       state: preservedDemo,
       legacyPasswordRemoved,
       sourceCleared: false,
+      legacyRemoved: false,
+      appStateCleaned: false,
       usedFreshSeed: false,
+      reusedExistingSession: false,
     };
   }
 
-  let sourceCleared = false;
-  if (localStore) {
-    try {
-      localStore.removeItem(legacyStorageKey);
-      const cleanSignedOut = stripSensitiveFieldsForStorage({
-        ...buildCleanSignedOutState(fallbackBase),
-        registeredAccounts: scrubResult.accounts,
-      });
-      localStore.setItem(appStateKey, JSON.stringify(cleanSignedOut));
-      sourceCleared = true;
-    } catch {
-      sourceCleared = false;
-    }
-  }
+  const cleanup = cleanupLegacyLocalStorageAfterMigration({
+    localStore,
+    appStateKey,
+    legacyStorageKey,
+    cleanSignedOut: {
+      ...buildCleanSignedOutState(fallbackBase),
+      registeredAccounts: scrubResult.accounts,
+    },
+  });
 
   return {
     status: 'migrated_preserved',
     state: preservedDemo,
     legacyPasswordRemoved,
-    sourceCleared,
+    sourceCleared: cleanup.sourceCleared,
+    legacyRemoved: cleanup.legacyRemoved,
+    appStateCleaned: cleanup.appStateCleaned,
     usedFreshSeed: false,
+    reusedExistingSession: false,
   };
 }
 
@@ -637,42 +740,145 @@ export function clearDemoSessionState(storage: StorageLike | null | undefined): 
 
 export interface DemoTransitionController {
   isIntentionalDemoSignOut: () => boolean;
-  shouldHandleSupabaseSignedOut: (currentUserId: string | null | undefined) => boolean;
-  beginDemoEntry: (epoch: number) => number;
+  shouldHandleSupabaseSignedOut: (
+    currentUserId: string | null | undefined,
+    currentEpoch?: number
+  ) => boolean;
+  beginDemoEntry: (epoch: number, sourceUserId?: string | null) => number;
+  markSignOutStarted: (transitionId: number) => void;
   completeDemoEntry: (transitionId: number) => void;
   abortDemoEntry: (transitionId?: number) => void;
+  hasPendingDelayedSignOut: () => boolean;
   getActiveTransitionEpoch: () => number | null;
 }
 
 /**
- * Coordinates intentional authenticated -> Demo Mode transitions so the
- * Supabase SIGNED_OUT event emitted by `enterDemoMode()` does not increment
- * the auth epoch or cancel Demo entry, while external SIGNED_OUT events
- * continue to wipe private authenticated state immediately.
+ * Coordinates intentional authenticated -> Demo Mode transitions across both
+ * synchronous and delayed Supabase SIGNED_OUT delivery:
+ *
+ * - While a Demo transition is active and `markSignOutStarted()` has been called,
+ *   the single expected SIGNED_OUT event is consumed and suppressed so it cannot
+ *   increment the auth epoch or cancel Demo entry.
+ * - If the transition completes before Supabase delivers that single SIGNED_OUT
+ *   event (for example, while React state propagation to `stateRef.current` is
+ *   still pending), a single-use, epoch- and identity-scoped pending token
+ *   (`pendingDelayedSignOut`) absorbs exactly that one delayed event.
+ * - The pending token is immediately cleared when: (a) that single event arrives,
+ *   (b) Demo identity becomes visible in `stateRef`, (c) a different user ID or
+ *   newer auth epoch is observed, or (d) any superseding auth flow calls
+ *   `abortDemoEntry()`.
+ * - Unrelated external SIGNED_OUT events are never suppressed indefinitely, and
+ *   no arbitrary timeouts are used.
  */
 export function createDemoTransitionController(): DemoTransitionController {
   let nextId = 0;
-  let activeTransition: { id: number; epoch: number } | null = null;
+  let activeTransition: {
+    id: number;
+    epoch: number;
+    sourceUserId: string | null;
+    signOutIssued: boolean;
+    signOutEventConsumed: boolean;
+  } | null = null;
+  let pendingDelayedSignOut: {
+    transitionId: number;
+    epoch: number;
+    sourceUserId: string | null;
+  } | null = null;
 
   return {
     isIntentionalDemoSignOut: () => activeTransition !== null,
-    shouldHandleSupabaseSignedOut: (currentUserId) => {
-      if (activeTransition !== null) return false;
+    hasPendingDelayedSignOut: () => pendingDelayedSignOut !== null,
+    shouldHandleSupabaseSignedOut: (currentUserId, currentEpoch) => {
+      // 1. Active in-flight Demo transition
+      if (activeTransition !== null) {
+        if (currentEpoch !== undefined && currentEpoch !== activeTransition.epoch) {
+          // Superseded by a newer auth epoch — never suppress the external event.
+          activeTransition = null;
+          pendingDelayedSignOut = null;
+          return shouldClearOnSupabaseSignedOut(currentUserId);
+        }
+        if (activeTransition.signOutIssued) {
+          if (!activeTransition.signOutEventConsumed) {
+            activeTransition.signOutEventConsumed = true;
+            return false;
+          }
+          // A second SIGNED_OUT during the same transition is unexpected.
+          return shouldClearOnSupabaseSignedOut(currentUserId);
+        }
+        // signOut() has not been called yet: ignore anonymous/Demo noise,
+        // but honor an unexpected external SIGNED_OUT for a real user.
+        if (!currentUserId || isDemoUserId(currentUserId)) {
+          return false;
+        }
+        return true;
+      }
+
+      // 2. Post-completion single-use token awaiting delayed intentional SIGNED_OUT
+      if (pendingDelayedSignOut !== null) {
+        if (currentEpoch !== undefined && currentEpoch !== pendingDelayedSignOut.epoch) {
+          pendingDelayedSignOut = null;
+          return shouldClearOnSupabaseSignedOut(currentUserId);
+        }
+        if (isDemoUserId(currentUserId)) {
+          pendingDelayedSignOut = null;
+          return false;
+        }
+        const expectedSource = pendingDelayedSignOut.sourceUserId;
+        const matchesExpectedSource =
+          expectedSource !== null ? currentUserId === expectedSource : !currentUserId;
+
+        pendingDelayedSignOut = null;
+        if (matchesExpectedSource) {
+          return false;
+        }
+        return shouldClearOnSupabaseSignedOut(currentUserId);
+      }
+
+      // 3. Normal operation
       return shouldClearOnSupabaseSignedOut(currentUserId);
     },
-    beginDemoEntry: (epoch) => {
+    beginDemoEntry: (epoch, sourceUserId = null) => {
       const id = ++nextId;
-      activeTransition = { id, epoch };
+      pendingDelayedSignOut = null;
+      activeTransition = {
+        id,
+        epoch,
+        sourceUserId,
+        signOutIssued: false,
+        signOutEventConsumed: false,
+      };
       return id;
+    },
+    markSignOutStarted: (transitionId) => {
+      if (activeTransition && activeTransition.id === transitionId) {
+        activeTransition.signOutIssued = true;
+      }
     },
     completeDemoEntry: (transitionId) => {
       if (activeTransition && activeTransition.id === transitionId) {
+        if (activeTransition.signOutIssued && !activeTransition.signOutEventConsumed) {
+          pendingDelayedSignOut = {
+            transitionId: activeTransition.id,
+            epoch: activeTransition.epoch,
+            sourceUserId: activeTransition.sourceUserId,
+          };
+        } else {
+          pendingDelayedSignOut = null;
+        }
         activeTransition = null;
       }
     },
     abortDemoEntry: (transitionId) => {
-      if (transitionId === undefined || (activeTransition && activeTransition.id === transitionId)) {
+      if (transitionId === undefined) {
         activeTransition = null;
+        pendingDelayedSignOut = null;
+        return;
+      }
+      if (activeTransition && activeTransition.id === transitionId) {
+        activeTransition = null;
+      }
+      if (pendingDelayedSignOut && pendingDelayedSignOut.transitionId === transitionId) {
+        pendingDelayedSignOut = null;
       }
     },
     getActiveTransitionEpoch: () => (activeTransition ? activeTransition.epoch : null),
@@ -687,15 +893,16 @@ export async function executeEnterDemoTransition(params: {
   getEpoch: () => number;
   incrementEpoch: () => number;
   controller: DemoTransitionController;
+  sourceUserId?: string | null;
   supabaseReady: boolean;
   hasActiveSession: () => Promise<boolean>;
   signOutSupabase: () => Promise<{ error: { message: string } | null }>;
   onResetRefs: () => void;
-  onCommitDemoState: () => void;
-  onClearPrivateStateOnFailure: () => void;
+  onCommitDemoState: (transitionEpoch: number) => void;
+  onClearPrivateStateOnFailure: (transitionEpoch: number) => void;
 }): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
   const startEpoch = params.incrementEpoch();
-  const transitionId = params.controller.beginDemoEntry(startEpoch);
+  const transitionId = params.controller.beginDemoEntry(startEpoch, params.sourceUserId ?? null);
   params.onResetRefs();
 
   try {
@@ -706,7 +913,7 @@ export async function executeEnterDemoTransition(params: {
       } catch (err) {
         params.controller.abortDemoEntry(transitionId);
         if (isFreshAuthEpoch(startEpoch, params.getEpoch())) {
-          params.onClearPrivateStateOnFailure();
+          params.onClearPrivateStateOnFailure(startEpoch);
         }
         return {
           ok: false,
@@ -720,19 +927,20 @@ export async function executeEnterDemoTransition(params: {
       }
 
       if (sessionActive) {
+        params.controller.markSignOutStarted(transitionId);
         try {
           const { error } = await params.signOutSupabase();
           if (error) {
             params.controller.abortDemoEntry(transitionId);
             if (isFreshAuthEpoch(startEpoch, params.getEpoch())) {
-              params.onClearPrivateStateOnFailure();
+              params.onClearPrivateStateOnFailure(startEpoch);
             }
             return { ok: false, error: error.message || 'SIGNOUT_FAILED' };
           }
         } catch (err) {
           params.controller.abortDemoEntry(transitionId);
           if (isFreshAuthEpoch(startEpoch, params.getEpoch())) {
-            params.onClearPrivateStateOnFailure();
+            params.onClearPrivateStateOnFailure(startEpoch);
           }
           return {
             ok: false,
@@ -747,13 +955,13 @@ export async function executeEnterDemoTransition(params: {
       return { ok: false, aborted: true };
     }
 
-    params.onCommitDemoState();
+    params.onCommitDemoState(startEpoch);
     params.controller.completeDemoEntry(transitionId);
     return { ok: true };
   } catch (err) {
     params.controller.abortDemoEntry(transitionId);
     if (isFreshAuthEpoch(startEpoch, params.getEpoch())) {
-      params.onClearPrivateStateOnFailure();
+      params.onClearPrivateStateOnFailure(startEpoch);
     }
     return {
       ok: false,
