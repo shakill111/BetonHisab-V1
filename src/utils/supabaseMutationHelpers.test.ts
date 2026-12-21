@@ -9,8 +9,10 @@ import {
   canSavePaySlipForMonth,
   classifySupabaseError,
   createInFlightMutationGuard,
+  executeAtomicRpcOrFallback,
   executeOptimisticWithRollback,
   getLocalizedMutationErrorKey,
+  isMissingRpcFunctionError,
   isSchemaColumnFallbackError,
 } from './supabaseMutationHelpers';
 
@@ -381,3 +383,278 @@ describe('Phase 2 static SQL, source-safety & i18n parity checks', () => {
     }
   });
 });
+
+describe('Phase 2 Final Correction — atomic RPC routing, fallback safety & reconciliation', () => {
+  it('isMissingRpcFunctionError matches only undeployed-function errors and rejects real DB/network failures', () => {
+    assert.equal(isMissingRpcFunctionError({ code: 'PGRST202', message: 'Could not find the function public.rpc_delete_day_log' }), true);
+    assert.equal(isMissingRpcFunctionError({ code: '42883', message: 'function public.rpc_mark_quick_attendance does not exist' }), true);
+    assert.equal(isMissingRpcFunctionError({ message: 'Could not find the function public.rpc_upsert_overtime_only in the schema cache' }), true);
+
+    assert.equal(isMissingRpcFunctionError({ code: '42501', message: 'permission denied for function' }), false);
+    assert.equal(isMissingRpcFunctionError({ code: '23505', message: 'duplicate key value violates unique constraint' }), false);
+    assert.equal(isMissingRpcFunctionError({ code: '23514', message: 'ALT_HOLIDAY_SAME_DATE' }), false);
+    assert.equal(isMissingRpcFunctionError({ code: '22P02', message: 'invalid input syntax' }), false);
+    assert.equal(isMissingRpcFunctionError({ code: 'PGRST301', status: 401, message: 'JWT expired' }), false);
+    assert.equal(isMissingRpcFunctionError(new Error('Failed to fetch')), false);
+    assert.equal(isMissingRpcFunctionError(null), false);
+  });
+
+  it('executeAtomicRpcOrFallback uses atomic RPC path without invoking legacy fallback when RPC succeeds', async () => {
+    let fallbackCalled = false;
+    let warnCalled = false;
+
+    const result = await executeAtomicRpcOrFallback({
+      rpcName: 'rpc_delete_day_log',
+      runRpc: async () => ({ data: { ok: true, deleted_attendance_count: 1, deleted_overtime_count: 1 }, error: null }),
+      legacyFallback: async () => {
+        fallbackCalled = true;
+        return undefined;
+      },
+      fallbackMessage: 'Failed to delete day log',
+      fallbackI18nKey: 'common.deleteFailed',
+      onLegacyFallback: () => {
+        warnCalled = true;
+      },
+    });
+
+    assert.equal(result.mode, 'rpc');
+    assert.deepEqual(result.data, { ok: true, deleted_attendance_count: 1, deleted_overtime_count: 1 });
+    assert.equal(fallbackCalled, false);
+    assert.equal(warnCalled, false);
+  });
+
+  it('never falls back to non-atomic sequential writes on real RPC errors (RLS, constraint, validation, network)', async () => {
+    const realErrors = [
+      { code: '42501', message: 'NOT_AUTHENTICATED', expectedKind: 'authorization' },
+      { code: '23514', message: 'ALT_HOLIDAY_SAME_DATE', expectedKind: 'constraint' },
+      { code: '23505', message: 'duplicate key value', expectedKind: 'constraint' },
+      { code: '22P02', message: 'INVALID_STATUS', expectedKind: 'validation' },
+      { message: 'Failed to fetch', expectedKind: 'network' },
+    ];
+
+    for (const sample of realErrors) {
+      let fallbackCalled = false;
+      await assert.rejects(
+        () =>
+          executeAtomicRpcOrFallback({
+            rpcName: 'rpc_upsert_attendance_and_ot',
+            runRpc: async () => ({ data: null, error: sample }),
+            legacyFallback: async () => {
+              fallbackCalled = true;
+              return undefined;
+            },
+            fallbackMessage: 'Failed to save day log',
+            fallbackI18nKey: 'common.saveFailed',
+          }),
+        (err: unknown) => err instanceof MutationError && err.kind === sample.expectedKind
+      );
+      assert.equal(fallbackCalled, false, `Fallback must not run for error ${sample.code ?? sample.message}`);
+    }
+  });
+
+  it('falls back ONLY on missing RPC (PGRST202/42883) and preserves honest step-1 commit on step-2 failure', async () => {
+    // Simulated DB state where step 1 commits attendance and step 2 fails clearing OT
+    const db = {
+      attendance: new Map<string, { status: string }>(),
+      overtime: new Map<string, { hours: number }>([['2026-12-20', { hours: 3 }]]),
+    };
+    const localState = {
+      attendance: new Map<string, { status: string }>(),
+      overtime: new Map<string, { hours: number }>([['2026-12-20', { hours: 3 }]]),
+    };
+    let warnedRpc = '';
+    let committedAtt = false;
+
+    await assert.rejects(
+      async () => {
+        try {
+          await executeAtomicRpcOrFallback({
+            rpcName: 'rpc_mark_quick_attendance',
+            runRpc: async () => ({
+              data: null,
+              error: { code: 'PGRST202', message: 'Could not find the function public.rpc_mark_quick_attendance' },
+            }),
+            legacyFallback: async () => {
+              db.attendance.set('2026-12-20', { status: 'absent' });
+              committedAtt = true;
+              assertSupabaseSuccess(
+                { error: { code: '500', message: 'overtime delete failed' } },
+                'Failed to clear overtime',
+                'common.deleteFailed'
+              );
+              return undefined;
+            },
+            fallbackMessage: 'Failed to save attendance',
+            fallbackI18nKey: 'common.saveFailed',
+            onLegacyFallback: (name) => {
+              warnedRpc = name;
+            },
+          });
+        } catch (err) {
+          if (committedAtt) {
+            localState.attendance.set('2026-12-20', { status: 'absent' });
+          }
+          throw err;
+        }
+      },
+      (err: unknown) => err instanceof MutationError && err.i18nKey === 'common.deleteFailed'
+    );
+
+    assert.equal(warnedRpc, 'rpc_mark_quick_attendance');
+    // Local state honestly mirrors DB: attendance committed, OT still present (not falsely rolled back)
+    assert.deepEqual(localState.attendance.get('2026-12-20'), { status: 'absent' });
+    assert.deepEqual(localState.overtime.get('2026-12-20'), { hours: 3 });
+
+    // Simulated retry with (user_id, date) conflict semantics clears OT without duplicates
+    db.attendance.set('2026-12-20', { status: 'absent' });
+    db.overtime.delete('2026-12-20');
+    assert.equal(db.attendance.size, 1);
+    assert.equal(db.overtime.size, 0);
+  });
+
+  it('keeps committed personal notifications read when legacy global preferences upsert fails', async () => {
+    let personalUpdated = false;
+    let notifications = [
+      { id: '11111111-1111-4111-8111-111111111111', is_global: false, is_read: false },
+      { id: 'global-1', is_global: true, is_read: false },
+    ];
+    let readGlobalIds: string[] = [];
+
+    const result = await executeOptimisticWithRollback({
+      getEpoch: () => 1,
+      applyOptimistic: () => {
+        readGlobalIds = ['global-1'];
+        notifications = notifications.map((n) => ({ ...n, is_read: true }));
+      },
+      rollback: () => {
+        readGlobalIds = [];
+        notifications = notifications.map((n) => {
+          if (n.is_global) return { ...n, is_read: false };
+          if (!personalUpdated) return { ...n, is_read: false };
+          return n;
+        });
+      },
+      remoteWrite: async () => {
+        await executeAtomicRpcOrFallback({
+          rpcName: 'rpc_mark_all_notifications_read',
+          runRpc: async () => ({
+            data: null,
+            error: { code: '42883', message: 'function rpc_mark_all_notifications_read does not exist' },
+          }),
+          legacyFallback: async () => {
+            personalUpdated = true;
+            assertSupabaseSuccess(
+              { error: { code: '500', message: 'worker_preferences upsert failed' } },
+              'Failed to save global notification read state',
+              'common.saveFailed'
+            );
+            return undefined;
+          },
+          fallbackMessage: 'Failed to mark notifications as read',
+        });
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.deepEqual(readGlobalIds, []);
+    // Personal notification stays read (mirrors committed DB row); global reverts to unread
+    assert.equal(notifications[0].is_read, true);
+    assert.equal(notifications[1].is_read, false);
+  });
+
+  it('prevents stale-epoch RPC errors from corrupting a newly active account', async () => {
+    let epoch = 100;
+    let newAccountState = { attendanceCount: 5 };
+    let errorNotified = false;
+
+    const result = await executeOptimisticWithRollback({
+      getEpoch: () => epoch,
+      applyOptimistic: () => undefined,
+      rollback: () => {
+        newAccountState = { attendanceCount: 0 };
+      },
+      remoteWrite: async () => {
+        await executeAtomicRpcOrFallback({
+          rpcName: 'rpc_delete_day_log',
+          runRpc: async () => {
+            epoch = 101; // Switched to another worker or Demo Mode
+            return { data: null, error: { code: '42501', message: 'permission denied' } };
+          },
+          legacyFallback: async () => undefined,
+          fallbackMessage: 'Delete failed',
+        });
+      },
+      onError: () => {
+        errorNotified = true;
+      },
+    });
+
+    assert.equal(result.stale, true);
+    assert.equal(newAccountState.attendanceCount, 5);
+    assert.equal(errorNotified, false);
+  });
+
+  it('ensures Demo Mode cannot invoke atomic Supabase RPCs', () => {
+    assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, true), false);
+    assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, false), false);
+  });
+
+  it('verifies migration 011 defines all 6 SECURITY INVOKER RPCs safely (static check only, NOT live Postgres)', () => {
+    const sqlPath = path.resolve(
+      process.cwd(),
+      'supabase/migrations/20261221_011_phase2_atomic_mutation_rpcs.sql'
+    );
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+
+    const rpcs = [
+      'rpc_mark_quick_attendance',
+      'rpc_upsert_overtime_only',
+      'rpc_upsert_attendance_and_ot',
+      'rpc_delete_day_log',
+      'rpc_mark_all_notifications_read',
+      'rpc_dismiss_notification',
+    ];
+    for (const rpc of rpcs) {
+      assert.match(sql, new RegExp(`create or replace function public\\.${rpc}\\b`, 'i'));
+      assert.match(sql, new RegExp(`revoke all on function public\\.${rpc}\\b[\\s\\S]*?from public, anon;`, 'i'));
+      assert.match(sql, new RegExp(`grant execute on function public\\.${rpc}\\b[\\s\\S]*?to authenticated;`, 'i'));
+    }
+
+    // Additive hardening for migration 010 trigger function
+    assert.match(sql, /alter function public\.enforce_locked_payslip_immutability\(\)\s+set search_path = public, pg_temp;/i);
+    assert.match(sql, /revoke all on function public\.enforce_locked_payslip_immutability\(\) from public, anon;/i);
+
+    // Every RPC must be SECURITY INVOKER with pinned search_path and auth.uid() check
+    assert.equal((sql.match(/^\s*security invoker\s*$/gim) ?? []).length, 6);
+    assert.equal((sql.match(/set search_path = public, pg_temp/gi) ?? []).length, 7); // 6 RPCs + 1 alter function
+    assert.equal((sql.match(/auth\.uid\(\)/gi) ?? []).length >= 6, true);
+
+    // Zero privilege escalation, destructive DDL, or secrets
+    assert.doesNotMatch(sql, /security definer/i);
+    assert.doesNotMatch(sql, /\bdrop\s+table\b/i);
+    assert.doesNotMatch(sql, /\btruncate\b/i);
+    assert.doesNotMatch(sql, /service_role/i);
+  });
+
+  it('verifies AppContext routes all 6 multi-step mutations through executeAtomicRpcOrFallback', () => {
+    const src = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AppContext.tsx'), 'utf8');
+    const rpcs = [
+      'rpc_mark_quick_attendance',
+      'rpc_upsert_overtime_only',
+      'rpc_upsert_attendance_and_ot',
+      'rpc_delete_day_log',
+      'rpc_mark_all_notifications_read',
+      'rpc_dismiss_notification',
+    ];
+    for (const rpc of rpcs) {
+      assert.ok(src.includes(`rpcName: '${rpc}'`), `Missing executeAtomicRpcOrFallback for ${rpc}`);
+      assert.ok(src.includes(`.rpc('${rpc}'`), `Missing supabase.rpc('${rpc}') call`);
+    }
+    assert.ok(src.includes('committedAttInFallback'));
+    assert.ok(src.includes('deletedAttInFallback'));
+    assert.ok(src.includes('personalUpdatedInFallback'));
+    assert.ok(src.includes('deletedPersonalInFallback'));
+    assert.ok(src.includes('clearedConflictInFallback'));
+  });
+});
+

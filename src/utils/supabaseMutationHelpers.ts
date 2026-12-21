@@ -68,6 +68,22 @@ export function isSchemaColumnFallbackError(error: unknown): boolean {
   return code === 'PGRST204' || code === '42703' || SCHEMA_CACHE_RE.test(msg);
 }
 
+const MISSING_RPC_RE = /could not find the function|function .* does not exist|pgrst202/i;
+
+/**
+ * Returns true ONLY when the server reports that the target RPC function has not
+ * yet been deployed to the database schema cache. Real permission, constraint,
+ * validation, or network errors MUST return false so callers never silently fall
+ * back to non-atomic sequential requests.
+ */
+export function isMissingRpcFunctionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as SupabaseErrorLike;
+  const code = typeof err.code === 'string' ? err.code : '';
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return code === 'PGRST202' || code === '42883' || MISSING_RPC_RE.test(msg);
+}
+
 export function classifySupabaseError(
   error: unknown,
   fallbackMessage = 'Operation failed',
@@ -294,3 +310,45 @@ export async function executeOptimisticWithRollback(params: {
     return { ok: false, error: classified };
   }
 }
+
+export interface AtomicRpcResult<T = unknown> {
+  mode: 'rpc' | 'legacy_fallback';
+  data?: T | null;
+}
+
+/**
+ * Executes a multi-step database mutation via an atomic PostgreSQL RPC when deployed.
+ * - If the RPC succeeds, returns `{ mode: 'rpc', data }`.
+ * - If the RPC fails for ANY real error (RLS, constraint, validation, network,
+ *   or transaction failure), throws immediately — NEVER falls back to non-atomic
+ *   sequential writes.
+ * - ONLY when the server reports the RPC function is not yet deployed (`PGRST202` /
+ *   `42883`), runs the caller-supplied `legacyFallback` with explicit reconciliation
+ *   if a later step fails after an earlier write already succeeded in the database.
+ */
+export async function executeAtomicRpcOrFallback<T = unknown>(params: {
+  rpcName: string;
+  runRpc: () => Promise<{ data?: T | null; error?: SupabaseErrorLike | null }>;
+  legacyFallback: () => Promise<T | undefined>;
+  fallbackMessage: string;
+  fallbackI18nKey?: string;
+  onLegacyFallback?: (rpcName: string) => void;
+}): Promise<AtomicRpcResult<T>> {
+  const rpcRes = await params.runRpc();
+  if (!rpcRes.error) {
+    return { mode: 'rpc', data: rpcRes.data };
+  }
+  if (!isMissingRpcFunctionError(rpcRes.error)) {
+    throw new MutationError(
+      classifySupabaseError(
+        rpcRes.error,
+        params.fallbackMessage,
+        params.fallbackI18nKey ?? 'common.saveFailed'
+      )
+    );
+  }
+  params.onLegacyFallback?.(params.rpcName);
+  const data = await params.legacyFallback();
+  return { mode: 'legacy_fallback', data };
+}
+

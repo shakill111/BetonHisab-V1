@@ -104,9 +104,19 @@ import {
   canSavePaySlipForMonth,
   classifySupabaseError,
   createInFlightMutationGuard,
+  executeAtomicRpcOrFallback,
   executeOptimisticWithRollback,
   isSchemaColumnFallbackError,
 } from '../utils/supabaseMutationHelpers';
+
+const warnedLegacyRpcs = new Set<string>();
+function warnLegacyRpcFallback(rpcName: string) {
+  if (warnedLegacyRpcs.has(rpcName)) return;
+  warnedLegacyRpcs.add(rpcName);
+  console.warn(
+    `[BetonHisab] Atomic RPC ${rpcName} is not deployed yet (run migration 20261221_011_phase2_atomic_mutation_rpcs.sql); using legacy sequential fallback.`
+  );
+}
 
 const STORAGE_KEY = APP_STATE_STORAGE_KEY;
 type PersistedState = PersistedAppState;
@@ -1917,49 +1927,98 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const resolvedDutyType: AttendanceDutyType =
           params.status === 'holiday_duty' ? 'holiday_duty' : 'normal';
 
+        let resolvedAttId: string | undefined;
+        let committedAttInFallback = false;
+
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
           try {
-            const attRes = await supabase.from('attendance').upsert(
-              {
-                user_id: userId,
-                date: params.date,
-                status: params.status,
-                note: preservedNote,
-                is_holiday_adjustment: isHolidayAdj,
-                duty_type: resolvedDutyType,
-                alternative_holiday_date: null,
-                holiday_reason: '',
-              },
-              { onConflict: 'user_id,date' }
-            );
-            if (attRes.error) {
-              if (isSchemaColumnFallbackError(attRes.error)) {
-                const fallbackRes = await supabase.from('attendance').upsert(
+            const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
+              rpcName: 'rpc_mark_quick_attendance',
+              runRpc: async () =>
+                await supabase!.rpc('rpc_mark_quick_attendance', {
+                  p_date: params.date,
+                  p_status: params.status,
+                  p_note: preservedNote,
+                  p_is_holiday_adjustment: isHolidayAdj,
+                  p_duty_type: resolvedDutyType,
+                }),
+              legacyFallback: async () => {
+                const attRes = await supabase!.from('attendance').upsert(
                   {
                     user_id: userId,
                     date: params.date,
                     status: params.status,
                     note: preservedNote,
                     is_holiday_adjustment: isHolidayAdj,
+                    duty_type: resolvedDutyType,
+                    alternative_holiday_date: null,
+                    holiday_reason: '',
                   },
                   { onConflict: 'user_id,date' }
                 );
-                assertSupabaseSuccess(fallbackRes, 'Failed to save attendance', 'common.saveFailed');
-              } else {
-                assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
-              }
-            }
-            if (params.status === 'absent') {
-              const delOtRes = await supabase
-                .from('overtime')
-                .delete()
-                .eq('user_id', userId)
-                .eq('date', params.date);
-              assertSupabaseSuccess(delOtRes, 'Failed to clear overtime for absent day', 'common.deleteFailed');
+                if (attRes.error) {
+                  if (isSchemaColumnFallbackError(attRes.error)) {
+                    const fallbackRes = await supabase!.from('attendance').upsert(
+                      {
+                        user_id: userId,
+                        date: params.date,
+                        status: params.status,
+                        note: preservedNote,
+                        is_holiday_adjustment: isHolidayAdj,
+                      },
+                      { onConflict: 'user_id,date' }
+                    );
+                    assertSupabaseSuccess(fallbackRes, 'Failed to save attendance', 'common.saveFailed');
+                  } else {
+                    assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
+                  }
+                }
+                committedAttInFallback = true;
+                if (params.status === 'absent') {
+                  const delOtRes = await supabase!
+                    .from('overtime')
+                    .delete()
+                    .eq('user_id', userId)
+                    .eq('date', params.date);
+                  assertSupabaseSuccess(delOtRes, 'Failed to clear overtime for absent day', 'common.deleteFailed');
+                }
+                return undefined;
+              },
+              fallbackMessage: 'Failed to save attendance',
+              fallbackI18nKey: 'common.saveFailed',
+              onLegacyFallback: warnLegacyRpcFallback,
+            });
+            if (rpcRes.mode === 'rpc' && rpcRes.data && typeof rpcRes.data.attendance_id === 'string') {
+              resolvedAttId = rpcRes.data.attendance_id;
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           } catch (err) {
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            // Honest reconciliation: if legacy fallback committed attendance before OT delete failed,
+            // reflect the committed attendance without pretending it rolled back in Postgres.
+            if (committedAttInFallback) {
+              setState((prev) => {
+                const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
+                const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
+                const attRecord: AttendanceRecord = {
+                  id: existingIdx >= 0 ? prev.attendance[existingIdx].id : `att-${Date.now()}`,
+                  user_id: userId,
+                  date: params.date,
+                  status: params.status,
+                  note: existingNote,
+                  is_holiday_adjustment: isHolidayAdj,
+                  duty_type: resolvedDutyType,
+                  alternative_holiday_date: null,
+                  holiday_reason: '',
+                  alternative_holiday_status: null,
+                };
+                const nextAttendance =
+                  existingIdx >= 0
+                    ? prev.attendance.map((a, idx) => (idx === existingIdx ? attRecord : a))
+                    : [attRecord, ...prev.attendance];
+                return { ...prev, attendance: nextAttendance };
+              });
+            }
             const classified = notifyMutationError(err, 'common.saveFailed');
             throw err instanceof MutationError ? err : new MutationError(classified);
           }
@@ -1969,7 +2028,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
           const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
           const attRecord: AttendanceRecord = {
-            id: existingIdx >= 0 ? prev.attendance[existingIdx].id : `att-${Date.now()}`,
+            id: existingIdx >= 0 ? prev.attendance[existingIdx].id : (resolvedAttId ?? `att-${Date.now()}`),
             user_id: userId,
             date: params.date,
             status: params.status,
@@ -2049,77 +2108,164 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           !curState.attendance.some((a) => a.date === params.date) &&
           (effectiveHours > 0 || params.snackBill || params.nightBill);
 
+        let resolvedOtId: string | undefined;
+        let resolvedFallbackAttId: string | undefined;
+        let deletedAttInFallback = false;
+        let committedOtInFallback = false;
+        let deletedOtInFallback = false;
+        let insertedAttFallback = false;
+        const hasOtPayload = effectiveHours > 0 || params.snackBill || params.nightBill;
+
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
           try {
-            if (shouldRemoveAttendance) {
-              const delAttRes = await supabase
-                .from('attendance')
-                .delete()
-                .eq('user_id', userId)
-                .eq('date', params.date);
-              assertSupabaseSuccess(delAttRes, 'Failed to remove attendance record', 'common.deleteFailed');
-            }
+            const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
+              rpcName: 'rpc_upsert_overtime_only',
+              runRpc: async () =>
+                await supabase!.rpc('rpc_upsert_overtime_only', {
+                  p_date: params.date,
+                  p_hours: effectiveHours,
+                  p_snack_bill: params.snackBill,
+                  p_night_bill: params.nightBill,
+                  p_calculated_amount: otCalc.total,
+                  p_duty_type: resolvedDutyType,
+                  p_entry_method: params.overtimeEntryMethod ?? 'hours',
+                  p_start_time: params.overtimeStartTime ?? null,
+                  p_end_time: params.overtimeEndTime ?? null,
+                  p_break_duration: clampedBreakDuration,
+                  p_remove_existing_attendance: shouldRemoveAttendance,
+                  p_ensure_attendance_fallback: needsAttendanceFallback,
+                }),
+              legacyFallback: async () => {
+                if (shouldRemoveAttendance) {
+                  const delAttRes = await supabase!
+                    .from('attendance')
+                    .delete()
+                    .eq('user_id', userId)
+                    .eq('date', params.date);
+                  assertSupabaseSuccess(delAttRes, 'Failed to remove attendance record', 'common.deleteFailed');
+                  deletedAttInFallback = true;
+                }
 
-            if (effectiveHours > 0 || params.snackBill || params.nightBill) {
-              const fullOtPayload = {
-                user_id: userId,
-                date: params.date,
-                hours: effectiveHours,
-                snack_bill: params.snackBill,
-                night_bill: params.nightBill,
-                calculated_amount: otCalc.total,
-                duty_type: resolvedDutyType,
-                overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
-                overtime_start_time: params.overtimeStartTime ?? null,
-                overtime_end_time: params.overtimeEndTime ?? null,
-                overtime_break_duration: clampedBreakDuration,
-              };
-              const otRes = await supabase
-                .from('overtime')
-                .upsert(fullOtPayload, { onConflict: 'user_id,date' });
-              if (otRes.error) {
-                if (isSchemaColumnFallbackError(otRes.error)) {
-                  const fallbackOtRes = await supabase.from('overtime').upsert(
+                if (hasOtPayload) {
+                  const fullOtPayload = {
+                    user_id: userId,
+                    date: params.date,
+                    hours: effectiveHours,
+                    snack_bill: params.snackBill,
+                    night_bill: params.nightBill,
+                    calculated_amount: otCalc.total,
+                    duty_type: resolvedDutyType,
+                    overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                    overtime_start_time: params.overtimeStartTime ?? null,
+                    overtime_end_time: params.overtimeEndTime ?? null,
+                    overtime_break_duration: clampedBreakDuration,
+                  };
+                  const otRes = await supabase!
+                    .from('overtime')
+                    .upsert(fullOtPayload, { onConflict: 'user_id,date' });
+                  if (otRes.error) {
+                    if (isSchemaColumnFallbackError(otRes.error)) {
+                      const fallbackOtRes = await supabase!.from('overtime').upsert(
+                        {
+                          user_id: userId,
+                          date: params.date,
+                          hours: effectiveHours,
+                          snack_bill: params.snackBill,
+                          night_bill: params.nightBill,
+                          calculated_amount: otCalc.total,
+                        },
+                        { onConflict: 'user_id,date' }
+                      );
+                      assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                    } else {
+                      assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                    }
+                  }
+                  committedOtInFallback = true;
+                } else {
+                  const delOtRes = await supabase!
+                    .from('overtime')
+                    .delete()
+                    .eq('user_id', userId)
+                    .eq('date', params.date);
+                  assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
+                  deletedOtInFallback = true;
+                }
+
+                if (needsAttendanceFallback) {
+                  const attFallbackRes = await supabase!.from('attendance').upsert(
                     {
                       user_id: userId,
                       date: params.date,
-                      hours: effectiveHours,
-                      snack_bill: params.snackBill,
-                      night_bill: params.nightBill,
-                      calculated_amount: otCalc.total,
+                      status: 'present',
+                      note: '',
+                      is_holiday_adjustment: false,
                     },
                     { onConflict: 'user_id,date' }
                   );
-                  assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
-                } else {
-                  assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                  assertSupabaseSuccess(attFallbackRes, 'Failed to save attendance', 'common.saveFailed');
+                  insertedAttFallback = true;
                 }
-              }
-            } else {
-              const delOtRes = await supabase
-                .from('overtime')
-                .delete()
-                .eq('user_id', userId)
-                .eq('date', params.date);
-              assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
-            }
-
-            if (needsAttendanceFallback) {
-              const attFallbackRes = await supabase.from('attendance').upsert(
-                {
-                  user_id: userId,
-                  date: params.date,
-                  status: 'present',
-                  note: '',
-                  is_holiday_adjustment: false,
-                },
-                { onConflict: 'user_id,date' }
-              );
-              assertSupabaseSuccess(attFallbackRes, 'Failed to save attendance', 'common.saveFailed');
+                return undefined;
+              },
+              fallbackMessage: 'Failed to save overtime',
+              fallbackI18nKey: 'common.saveFailed',
+              onLegacyFallback: warnLegacyRpcFallback,
+            });
+            if (rpcRes.mode === 'rpc' && rpcRes.data) {
+              if (typeof rpcRes.data.overtime_id === 'string') resolvedOtId = rpcRes.data.overtime_id;
+              if (typeof rpcRes.data.attendance_id === 'string') resolvedFallbackAttId = rpcRes.data.attendance_id;
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           } catch (err) {
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            // Honest reconciliation for legacy fallback partial commits
+            if (deletedAttInFallback || committedOtInFallback || deletedOtInFallback || insertedAttFallback) {
+              setState((prev) => {
+                let nextAttendance = prev.attendance;
+                if (deletedAttInFallback) {
+                  nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
+                } else if (insertedAttFallback && !prev.attendance.some((a) => a.date === params.date)) {
+                  nextAttendance = [
+                    {
+                      id: `att-${Date.now()}`,
+                      user_id: userId,
+                      date: params.date,
+                      status: 'present' as AttendanceStatus,
+                      note: '',
+                      is_holiday_adjustment: false,
+                      duty_type: 'normal',
+                    },
+                    ...prev.attendance,
+                  ];
+                }
+                let nextOvertime = prev.overtime;
+                if (committedOtInFallback) {
+                  const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+                  const otRecord: OvertimeRecord = {
+                    id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
+                    user_id: userId,
+                    date: params.date,
+                    hours: effectiveHours,
+                    snack_bill: params.snackBill,
+                    night_bill: params.nightBill,
+                    calculated_amount: otCalc.total,
+                    duty_type: resolvedDutyType,
+                    overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                    overtime_start_time: params.overtimeStartTime ?? null,
+                    overtime_end_time: params.overtimeEndTime ?? null,
+                    overtime_break_duration: clampedBreakDuration,
+                  };
+                  nextOvertime =
+                    existingOtIdx >= 0
+                      ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
+                      : [otRecord, ...prev.overtime];
+                } else if (deletedOtInFallback) {
+                  nextOvertime = prev.overtime.filter((o) => o.date !== params.date);
+                }
+                return { ...prev, attendance: nextAttendance, overtime: nextOvertime };
+              });
+            }
             const classified = notifyMutationError(err, 'common.saveFailed');
             throw err instanceof MutationError ? err : new MutationError(classified);
           }
@@ -2128,9 +2274,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setState((prev) => {
           const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
           let nextOvertime = prev.overtime;
-          if (effectiveHours > 0 || params.snackBill || params.nightBill) {
+          if (hasOtPayload) {
             const otRecord: OvertimeRecord = {
-              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
+              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : (resolvedOtId ?? `ot-${Date.now()}`),
               user_id: userId,
               date: params.date,
               hours: effectiveHours,
@@ -2154,10 +2300,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           let nextAttendance = prev.attendance;
           if (shouldRemoveAttendance) {
             nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
-          } else if (needsAttendanceFallback) {
+          } else if (needsAttendanceFallback && !prev.attendance.some((a) => a.date === params.date)) {
             nextAttendance = [
               {
-                id: `att-${Date.now()}`,
+                id: resolvedFallbackAttId ?? `att-${Date.now()}`,
                 user_id: userId,
                 date: params.date,
                 status: 'present' as AttendanceStatus,
@@ -2187,17 +2333,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const userId = curState.user?.id ?? curState.profile.id;
         const opEpoch = authEpochRef.current;
 
+        let deletedAttInFallback = false;
+        let deletedOtInFallback = false;
+
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
           try {
-            const [attDelRes, otDelRes] = await Promise.all([
-              supabase.from('attendance').delete().eq('user_id', userId).eq('date', date),
-              supabase.from('overtime').delete().eq('user_id', userId).eq('date', date),
-            ]);
-            assertSupabaseSuccess(attDelRes, 'Failed to delete attendance record', 'common.deleteFailed');
-            assertSupabaseSuccess(otDelRes, 'Failed to delete overtime record', 'common.deleteFailed');
+            await executeAtomicRpcOrFallback({
+              rpcName: 'rpc_delete_day_log',
+              runRpc: async () =>
+                await supabase!.rpc('rpc_delete_day_log', { p_date: date }),
+              legacyFallback: async () => {
+                const [attDelRes, otDelRes] = await Promise.all([
+                  supabase!.from('attendance').delete().eq('user_id', userId).eq('date', date),
+                  supabase!.from('overtime').delete().eq('user_id', userId).eq('date', date),
+                ]);
+                if (!attDelRes.error) deletedAttInFallback = true;
+                if (!otDelRes.error) deletedOtInFallback = true;
+                assertSupabaseSuccess(attDelRes, 'Failed to delete attendance record', 'common.deleteFailed');
+                assertSupabaseSuccess(otDelRes, 'Failed to delete overtime record', 'common.deleteFailed');
+                return undefined;
+              },
+              fallbackMessage: 'Failed to delete day log',
+              fallbackI18nKey: 'common.deleteFailed',
+              onLegacyFallback: warnLegacyRpcFallback,
+            });
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           } catch (err) {
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            // Honest reconciliation: only drop records whose delete actually committed in Postgres
+            if (deletedAttInFallback || deletedOtInFallback) {
+              setState((prev) => ({
+                ...prev,
+                attendance: deletedAttInFallback
+                  ? prev.attendance.filter((a) => a.date !== date)
+                  : prev.attendance,
+                overtime: deletedOtInFallback
+                  ? prev.overtime.filter((o) => o.date !== date)
+                  : prev.overtime,
+              }));
+            }
             const classified = notifyMutationError(err, 'common.deleteFailed');
             throw err instanceof MutationError ? err : new MutationError(classified);
           }
@@ -2302,12 +2476,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const cur = stateRef.current;
     const uid = cur.user?.id;
     const prevReadGlobals = cur.readGlobalNotificationIds;
-    const prevUnreadIds = cur.notifications.filter((n) => !n.is_read).map((n) => n.id);
+    const prevUnreadPersonalIds = cur.notifications
+      .filter((n) => !n.is_read && !n.is_global)
+      .map((n) => n.id);
+    const prevUnreadGlobalIds = cur.notifications
+      .filter((n) => !n.is_read && n.is_global)
+      .map((n) => n.id);
     const globalIds = cur.notifications.filter((n) => n.is_global).map((n) => n.id);
     const mergedGlobals = Array.from(new Set([...prevReadGlobals, ...globalIds]));
     const needsGlobalsWrite = mergedGlobals.length > prevReadGlobals.length;
 
     if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
+      const startEpoch = authEpochRef.current;
+      let personalUpdatedInFallback = false;
+      let committedGlobals: string[] | null = null;
+
       void executeOptimisticWithRollback({
         getEpoch: () => authEpochRef.current,
         applyOptimistic: () => {
@@ -2324,31 +2507,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         },
         rollback: () => {
-          const unreadSet = new Set(prevUnreadIds);
+          // Honest reconciliation: if legacy fallback already committed personal rows as read,
+          // only revert the global read IDs/states whose preferences upsert failed.
+          const unreadPersonalSet = new Set(prevUnreadPersonalIds);
+          const unreadGlobalSet = new Set(prevUnreadGlobalIds);
           setState((prev) => ({
             ...prev,
             readGlobalNotificationIds: prevReadGlobals,
-            notifications: prev.notifications.map((n) =>
-              unreadSet.has(n.id) ? { ...n, is_read: false } : n
-            ),
+            notifications: prev.notifications.map((n) => {
+              if (unreadGlobalSet.has(n.id)) return { ...n, is_read: false };
+              if (!personalUpdatedInFallback && unreadPersonalSet.has(n.id)) {
+                return { ...n, is_read: false };
+              }
+              return n;
+            }),
           }));
         },
         remoteWrite: async () => {
-          const updateRes = await supabase!
-            .from('notifications')
-            .update({ is_read: true })
-            .eq('user_id', uid!)
-            .eq('is_read', false);
-          if (updateRes.error) return updateRes;
+          const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
+            rpcName: 'rpc_mark_all_notifications_read',
+            runRpc: async () =>
+              await supabase!.rpc('rpc_mark_all_notifications_read', {
+                p_global_ids: mergedGlobals,
+              }),
+            legacyFallback: async () => {
+              const updateRes = await supabase!
+                .from('notifications')
+                .update({ is_read: true })
+                .eq('user_id', uid!)
+                .eq('is_read', false);
+              assertSupabaseSuccess(updateRes, 'Failed to mark notifications as read', 'common.saveFailed');
+              personalUpdatedInFallback = true;
 
-          if (needsGlobalsWrite) {
-            const prefRes = await supabase!
-              .from('worker_preferences')
-              .upsert(
-                { user_id: uid!, read_global_notification_ids: mergedGlobals },
-                { onConflict: 'user_id' }
-              );
-            if (prefRes.error) return prefRes;
+              if (needsGlobalsWrite) {
+                const prefRes = await supabase!
+                  .from('worker_preferences')
+                  .upsert(
+                    { user_id: uid!, read_global_notification_ids: mergedGlobals },
+                    { onConflict: 'user_id' }
+                  );
+                assertSupabaseSuccess(prefRes, 'Failed to save global notification read state', 'common.saveFailed');
+              }
+              return undefined;
+            },
+            fallbackMessage: 'Failed to mark notifications as read',
+            fallbackI18nKey: 'common.saveFailed',
+            onLegacyFallback: warnLegacyRpcFallback,
+          });
+          if (
+            rpcRes.mode === 'rpc' &&
+            rpcRes.data &&
+            Array.isArray(rpcRes.data.read_global_notification_ids)
+          ) {
+            committedGlobals = rpcRes.data.read_global_notification_ids.filter(
+              (x): x is string => typeof x === 'string' && x.trim().length > 0
+            );
           }
         },
         onError: (err) => {
@@ -2356,6 +2569,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
         fallbackMessage: 'Failed to mark notifications as read',
         fallbackI18nKey: 'common.saveFailed',
+      }).then((result) => {
+        if (result.ok && committedGlobals && isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
+          const syncedGlobals = committedGlobals;
+          setState((prev) => ({
+            ...prev,
+            readGlobalNotificationIds: Array.from(
+              new Set([...prev.readGlobalNotificationIds, ...syncedGlobals])
+            ),
+          }));
+        }
       });
       return;
     }
@@ -2385,28 +2608,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? [...cur.dismissedNotificationIds, id]
           : cur.dismissedNotificationIds;
 
+        let deletedPersonalInFallback = false;
+        let committedDismissedIds: string[] | null = null;
+
         if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
           try {
-            if (!target?.is_global && isUuid(id)) {
-              const delRes = await supabase
-                .from('notifications')
-                .delete()
-                .eq('id', id)
-                .eq('user_id', uid!);
-              assertSupabaseSuccess(delRes, 'Failed to dismiss notification', 'common.deleteFailed');
-            }
-            if (shouldPersistDismiss) {
-              const prefRes = await supabase
-                .from('worker_preferences')
-                .upsert(
-                  { user_id: uid!, dismissed_notification_ids: nextDismissed },
-                  { onConflict: 'user_id' }
-                );
-              assertSupabaseSuccess(prefRes, 'Failed to save dismissed notification preference', 'common.saveFailed');
+            const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
+              rpcName: 'rpc_dismiss_notification',
+              runRpc: async () =>
+                await supabase!.rpc('rpc_dismiss_notification', {
+                  p_notification_id: id,
+                  p_is_global: Boolean(target?.is_global),
+                }),
+              legacyFallback: async () => {
+                if (!target?.is_global && isUuid(id)) {
+                  const delRes = await supabase!
+                    .from('notifications')
+                    .delete()
+                    .eq('id', id)
+                    .eq('user_id', uid!);
+                  assertSupabaseSuccess(delRes, 'Failed to dismiss notification', 'common.deleteFailed');
+                  deletedPersonalInFallback = true;
+                }
+                if (shouldPersistDismiss) {
+                  const prefRes = await supabase!
+                    .from('worker_preferences')
+                    .upsert(
+                      { user_id: uid!, dismissed_notification_ids: nextDismissed },
+                      { onConflict: 'user_id' }
+                    );
+                  assertSupabaseSuccess(prefRes, 'Failed to save dismissed notification preference', 'common.saveFailed');
+                }
+                return undefined;
+              },
+              fallbackMessage: 'Failed to dismiss notification',
+              fallbackI18nKey: 'common.deleteFailed',
+              onLegacyFallback: warnLegacyRpcFallback,
+            });
+            if (
+              rpcRes.mode === 'rpc' &&
+              rpcRes.data &&
+              Array.isArray(rpcRes.data.dismissed_notification_ids)
+            ) {
+              committedDismissedIds = rpcRes.data.dismissed_notification_ids.filter(
+                (x): x is string => typeof x === 'string' && x.trim().length > 0
+              );
             }
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           } catch (err) {
             if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            // Honest reconciliation: if the personal DB row was already deleted in legacy fallback
+            // before worker_preferences upsert failed, remove that row locally without faking prefs.
+            if (deletedPersonalInFallback) {
+              setState((prev) => ({
+                ...prev,
+                notifications: prev.notifications.filter((n) => n.id !== id),
+              }));
+            }
             const classified = notifyMutationError(err, 'common.deleteFailed');
             throw err instanceof MutationError ? err : new MutationError(classified);
           }
@@ -2414,9 +2672,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setState((prev) => ({
           ...prev,
-          dismissedNotificationIds: prev.dismissedNotificationIds.includes(id)
-            ? prev.dismissedNotificationIds
-            : [...prev.dismissedNotificationIds, id],
+          dismissedNotificationIds: committedDismissedIds
+            ? Array.from(new Set([...prev.dismissedNotificationIds, ...committedDismissedIds]))
+            : prev.dismissedNotificationIds.includes(id)
+              ? prev.dismissedNotificationIds
+              : [...prev.dismissedNotificationIds, id],
           notifications: prev.notifications.filter((n) => n.id !== id),
         }));
       });
@@ -2637,99 +2897,212 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           params.overtimeDutyType ??
           (resolvedDutyType === 'general_duty' ? 'general_duty_ot' : 'regular_ot');
 
+        let resolvedAttId: string | undefined;
+        let resolvedOtId: string | undefined;
+        let clearedConflictInFallback = false;
+        let committedAttInFallback = false;
+        let committedOtInFallback = false;
+        let deletedOtInFallback = false;
+        const hasOtPayload = effectiveHours > 0 || effectiveSnack || effectiveNight;
+
         if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
           try {
-            if (params.replaceHolidayConflictWorkDate) {
-              const conflictRes = await supabase
-                .from('attendance')
-                .update({
-                  alternative_holiday_date: null,
-                  duty_type: 'normal',
-                  holiday_reason: '',
-                })
-                .eq('user_id', userId)
-                .eq('date', params.replaceHolidayConflictWorkDate);
-              assertSupabaseSuccess(conflictRes, 'Failed to clear conflicting holiday assignment', 'common.saveFailed');
+            const rpcRes = await executeAtomicRpcOrFallback<Record<string, unknown>>({
+              rpcName: 'rpc_upsert_attendance_and_ot',
+              runRpc: async () =>
+                await supabase!.rpc('rpc_upsert_attendance_and_ot', {
+                  p_date: params.date,
+                  p_status: params.status,
+                  p_note: resolvedNote,
+                  p_is_holiday_adjustment: params.isHolidayAdjustment,
+                  p_duty_type: resolvedDutyType,
+                  p_alternative_holiday_date: cleanAltHoliday,
+                  p_holiday_reason: cleanHolidayReason,
+                  p_replace_holiday_conflict_date: params.replaceHolidayConflictWorkDate ?? null,
+                  p_ot_hours: effectiveHours,
+                  p_snack_bill: effectiveSnack,
+                  p_night_bill: effectiveNight,
+                  p_calculated_amount: otCalc.total,
+                  p_ot_duty_type: resolvedOtDutyType,
+                  p_ot_entry_method: params.overtimeEntryMethod ?? 'hours',
+                  p_ot_start_time: params.overtimeStartTime ?? null,
+                  p_ot_end_time: params.overtimeEndTime ?? null,
+                  p_ot_break_duration: clampedBreakDuration,
+                }),
+              legacyFallback: async () => {
+                if (params.replaceHolidayConflictWorkDate) {
+                  const conflictRes = await supabase!
+                    .from('attendance')
+                    .update({
+                      alternative_holiday_date: null,
+                      duty_type: 'normal',
+                      holiday_reason: '',
+                    })
+                    .eq('user_id', userId)
+                    .eq('date', params.replaceHolidayConflictWorkDate);
+                  assertSupabaseSuccess(conflictRes, 'Failed to clear conflicting holiday assignment', 'common.saveFailed');
+                  clearedConflictInFallback = true;
+                }
+
+                const fullAttPayload = {
+                  user_id: userId,
+                  date: params.date,
+                  status: params.status,
+                  note: resolvedNote,
+                  is_holiday_adjustment: params.isHolidayAdjustment,
+                  duty_type: resolvedDutyType,
+                  alternative_holiday_date: cleanAltHoliday,
+                  holiday_reason: cleanHolidayReason,
+                };
+
+                const attRes = await supabase!
+                  .from('attendance')
+                  .upsert(fullAttPayload, { onConflict: 'user_id,date' });
+                if (attRes.error) {
+                  if (isSchemaColumnFallbackError(attRes.error)) {
+                    const fallbackAttRes = await supabase!.from('attendance').upsert(
+                      {
+                        user_id: userId,
+                        date: params.date,
+                        status: params.status,
+                        note: resolvedNote,
+                        is_holiday_adjustment: params.isHolidayAdjustment,
+                      },
+                      { onConflict: 'user_id,date' }
+                    );
+                    assertSupabaseSuccess(fallbackAttRes, 'Failed to save attendance', 'common.saveFailed');
+                  } else {
+                    assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
+                  }
+                }
+                committedAttInFallback = true;
+
+                if (hasOtPayload) {
+                  const fullOtPayload = {
+                    user_id: userId,
+                    date: params.date,
+                    hours: effectiveHours,
+                    snack_bill: effectiveSnack,
+                    night_bill: effectiveNight,
+                    calculated_amount: otCalc.total,
+                    duty_type: resolvedOtDutyType,
+                    overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                    overtime_start_time: params.overtimeStartTime ?? null,
+                    overtime_end_time: params.overtimeEndTime ?? null,
+                    overtime_break_duration: clampedBreakDuration,
+                  };
+                  const otRes = await supabase!
+                    .from('overtime')
+                    .upsert(fullOtPayload, { onConflict: 'user_id,date' });
+                  if (otRes.error) {
+                    if (isSchemaColumnFallbackError(otRes.error)) {
+                      const fallbackOtRes = await supabase!.from('overtime').upsert(
+                        {
+                          user_id: userId,
+                          date: params.date,
+                          hours: effectiveHours,
+                          snack_bill: effectiveSnack,
+                          night_bill: effectiveNight,
+                          calculated_amount: otCalc.total,
+                        },
+                        { onConflict: 'user_id,date' }
+                      );
+                      assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                    } else {
+                      assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                    }
+                  }
+                  committedOtInFallback = true;
+                } else {
+                  const delOtRes = await supabase!
+                    .from('overtime')
+                    .delete()
+                    .eq('user_id', userId)
+                    .eq('date', params.date);
+                  assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
+                  deletedOtInFallback = true;
+                }
+                return undefined;
+              },
+              fallbackMessage: 'Failed to save day log',
+              fallbackI18nKey: 'common.saveFailed',
+              onLegacyFallback: warnLegacyRpcFallback,
+            });
+            if (rpcRes.mode === 'rpc' && rpcRes.data) {
+              if (typeof rpcRes.data.attendance_id === 'string') resolvedAttId = rpcRes.data.attendance_id;
+              if (typeof rpcRes.data.overtime_id === 'string') resolvedOtId = rpcRes.data.overtime_id;
             }
-
-            const fullAttPayload = {
-              user_id: userId,
-              date: params.date,
-              status: params.status,
-              note: resolvedNote,
-              is_holiday_adjustment: params.isHolidayAdjustment,
-              duty_type: resolvedDutyType,
-              alternative_holiday_date: cleanAltHoliday,
-              holiday_reason: cleanHolidayReason,
-            };
-
-            const attRes = await supabase
-              .from('attendance')
-              .upsert(fullAttPayload, { onConflict: 'user_id,date' });
-            if (attRes.error) {
-              if (isSchemaColumnFallbackError(attRes.error)) {
-                const fallbackAttRes = await supabase.from('attendance').upsert(
-                  {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+          } catch (err) {
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
+            // Honest reconciliation: reflect only steps that actually committed in Postgres during fallback
+            if (
+              clearedConflictInFallback ||
+              committedAttInFallback ||
+              committedOtInFallback ||
+              deletedOtInFallback
+            ) {
+              setState((prev) => {
+                let nextAttendance =
+                  clearedConflictInFallback && params.replaceHolidayConflictWorkDate
+                    ? prev.attendance.map((a) =>
+                        a.date === params.replaceHolidayConflictWorkDate
+                          ? {
+                              ...a,
+                              duty_type: 'normal' as AttendanceDutyType,
+                              alternative_holiday_date: null,
+                              holiday_reason: '',
+                              alternative_holiday_status: null,
+                            }
+                          : a
+                      )
+                    : prev.attendance;
+                if (committedAttInFallback) {
+                  const existingAttIdx = nextAttendance.findIndex((a) => a.date === params.date);
+                  const attRecord: AttendanceRecord = {
+                    id: existingAttIdx >= 0 ? nextAttendance[existingAttIdx].id : `att-${Date.now()}`,
                     user_id: userId,
                     date: params.date,
                     status: params.status,
                     note: resolvedNote,
                     is_holiday_adjustment: params.isHolidayAdjustment,
-                  },
-                  { onConflict: 'user_id,date' }
-                );
-                assertSupabaseSuccess(fallbackAttRes, 'Failed to save attendance', 'common.saveFailed');
-              } else {
-                assertSupabaseSuccess(attRes, 'Failed to save attendance', 'common.saveFailed');
-              }
-            }
-
-            if (effectiveHours > 0 || effectiveSnack || effectiveNight) {
-              const fullOtPayload = {
-                user_id: userId,
-                date: params.date,
-                hours: effectiveHours,
-                snack_bill: effectiveSnack,
-                night_bill: effectiveNight,
-                calculated_amount: otCalc.total,
-                duty_type: resolvedOtDutyType,
-                overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
-                overtime_start_time: params.overtimeStartTime ?? null,
-                overtime_end_time: params.overtimeEndTime ?? null,
-                overtime_break_duration: clampedBreakDuration,
-              };
-              const otRes = await supabase
-                .from('overtime')
-                .upsert(fullOtPayload, { onConflict: 'user_id,date' });
-              if (otRes.error) {
-                if (isSchemaColumnFallbackError(otRes.error)) {
-                  const fallbackOtRes = await supabase.from('overtime').upsert(
-                    {
-                      user_id: userId,
-                      date: params.date,
-                      hours: effectiveHours,
-                      snack_bill: effectiveSnack,
-                      night_bill: effectiveNight,
-                      calculated_amount: otCalc.total,
-                    },
-                    { onConflict: 'user_id,date' }
-                  );
-                  assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
-                } else {
-                  assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
+                    duty_type: resolvedDutyType,
+                    alternative_holiday_date: cleanAltHoliday,
+                    holiday_reason: cleanHolidayReason,
+                    alternative_holiday_status: resolvedAltStatus,
+                  };
+                  nextAttendance =
+                    existingAttIdx >= 0
+                      ? nextAttendance.map((a, idx) => (idx === existingAttIdx ? attRecord : a))
+                      : [attRecord, ...nextAttendance];
                 }
-              }
-            } else {
-              const delOtRes = await supabase
-                .from('overtime')
-                .delete()
-                .eq('user_id', userId)
-                .eq('date', params.date);
-              assertSupabaseSuccess(delOtRes, 'Failed to delete overtime', 'common.deleteFailed');
+                let nextOvertime = prev.overtime;
+                if (committedOtInFallback) {
+                  const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+                  const otRecord: OvertimeRecord = {
+                    id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
+                    user_id: userId,
+                    date: params.date,
+                    hours: effectiveHours,
+                    snack_bill: effectiveSnack,
+                    night_bill: effectiveNight,
+                    calculated_amount: otCalc.total,
+                    duty_type: resolvedOtDutyType,
+                    overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
+                    overtime_start_time: params.overtimeStartTime ?? null,
+                    overtime_end_time: params.overtimeEndTime ?? null,
+                    overtime_break_duration: clampedBreakDuration,
+                  };
+                  nextOvertime =
+                    existingOtIdx >= 0
+                      ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
+                      : [otRecord, ...prev.overtime];
+                } else if (deletedOtInFallback) {
+                  nextOvertime = prev.overtime.filter((o) => o.date !== params.date);
+                }
+                return { ...prev, attendance: nextAttendance, overtime: nextOvertime };
+              });
             }
-            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
-          } catch (err) {
-            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
             const classified = notifyMutationError(err, 'common.saveFailed');
             throw err instanceof MutationError ? err : new MutationError(classified);
           }
@@ -2752,7 +3125,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const existingAttIdx = cleanedAttendance.findIndex((a) => a.date === params.date);
           const attRecord: AttendanceRecord = {
-            id: existingAttIdx >= 0 ? cleanedAttendance[existingAttIdx].id : `att-${Date.now()}`,
+            id: existingAttIdx >= 0 ? cleanedAttendance[existingAttIdx].id : (resolvedAttId ?? `att-${Date.now()}`),
             user_id: userId,
             date: params.date,
             status: params.status,
@@ -2770,9 +3143,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
           let nextOvertime = prev.overtime;
-          if (effectiveHours > 0 || effectiveSnack || effectiveNight) {
+          if (hasOtPayload) {
             const otRecord: OvertimeRecord = {
-              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
+              id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : (resolvedOtId ?? `ot-${Date.now()}`),
               user_id: userId,
               date: params.date,
               hours: effectiveHours,
