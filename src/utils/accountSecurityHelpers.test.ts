@@ -17,32 +17,16 @@ import { createBlankProfile } from './profileHydrationHelpers';
 
 const baseAccounts: LocalRegisteredAccount[] = [
   {
-    email: DEMO_WORKER_EMAIL,
-    password: 'password123',
-    role: 'worker',
-    hasCompletedProfile: true,
-    userId: DEMO_WORKER_ID,
-  },
-  {
     email: 'sumi@example.com',
-    password: 'secret123',
     role: 'worker',
     hasCompletedProfile: true,
     userId: 'worker-100',
   },
   {
     email: 'other@example.com',
-    password: 'other123',
     role: 'worker',
     hasCompletedProfile: false,
     userId: 'worker-200',
-  },
-  {
-    email: 'google.worker@betonhisab.bd',
-    password: '',
-    role: 'worker',
-    hasCompletedProfile: true,
-    userId: 'worker-google-1',
   },
 ];
 
@@ -54,7 +38,7 @@ describe('validateAndPrepareLocalEmailChange', () => {
           currentUserId: DEMO_WORKER_ID,
           currentEmail: DEMO_WORKER_EMAIL,
           newEmail: 'new@example.com',
-          currentPassword: 'password123',
+          currentPassword: '',
           registeredAccounts: baseAccounts,
         }),
       /DEMO_ACCOUNT_IMMUTABLE/
@@ -68,7 +52,7 @@ describe('validateAndPrepareLocalEmailChange', () => {
           currentUserId: 'worker-100',
           currentEmail: 'sumi@example.com',
           newEmail: 'not-an-email',
-          currentPassword: 'secret123',
+          currentPassword: '',
           registeredAccounts: baseAccounts,
         }),
       /INVALID_EMAIL/
@@ -82,67 +66,25 @@ describe('validateAndPrepareLocalEmailChange', () => {
           currentUserId: 'worker-100',
           currentEmail: 'sumi@example.com',
           newEmail: '  SUMI@example.com ',
-          currentPassword: 'secret123',
+          currentPassword: '',
           registeredAccounts: baseAccounts,
         }),
       /SAME_EMAIL/
     );
   });
 
-  it('rejects wrong current password when account uses a password', () => {
+  it('rejects non-Supabase local email mutation with AUTH_PROVIDER_REQUIRED', () => {
     assert.throws(
       () =>
         validateAndPrepareLocalEmailChange({
           currentUserId: 'worker-100',
           currentEmail: 'sumi@example.com',
-          newEmail: 'sumi.new@example.com',
-          currentPassword: 'wrong-password',
+          newEmail: 'sumi.updated@example.com',
+          currentPassword: '',
           registeredAccounts: baseAccounts,
         }),
-      /WRONG_CURRENT_PASSWORD/
+      /AUTH_PROVIDER_REQUIRED/
     );
-  });
-
-  it('blocks duplicate email collision against another registered account', () => {
-    assert.throws(
-      () =>
-        validateAndPrepareLocalEmailChange({
-          currentUserId: 'worker-100',
-          currentEmail: 'sumi@example.com',
-          newEmail: 'OTHER@example.com',
-          currentPassword: 'secret123',
-          registeredAccounts: baseAccounts,
-        }),
-      /EMAIL_ALREADY_EXISTS/
-    );
-  });
-
-  it('updates matching local account email cleanly and preserves other accounts', () => {
-    const result = validateAndPrepareLocalEmailChange({
-      currentUserId: 'worker-100',
-      currentEmail: 'sumi@example.com',
-      newEmail: ' Sumi.Updated@Example.COM ',
-      currentPassword: 'secret123',
-      registeredAccounts: baseAccounts,
-    });
-
-    assert.equal(result.updatedEmail, 'sumi.updated@example.com');
-    const updatedAcc = result.updatedAccounts.find((a) => a.userId === 'worker-100');
-    assert.equal(updatedAcc?.email, 'sumi.updated@example.com');
-    assert.equal(updatedAcc?.password, 'secret123');
-    assert.equal(result.updatedAccounts.find((a) => a.userId === 'worker-200')?.email, 'other@example.com');
-  });
-
-  it('allows OAuth preview local user with empty password to update email without a prior password', () => {
-    const result = validateAndPrepareLocalEmailChange({
-      currentUserId: 'worker-google-1',
-      currentEmail: 'google.worker@betonhisab.bd',
-      newEmail: 'mina.rmg@example.com',
-      currentPassword: '',
-      registeredAccounts: baseAccounts,
-    });
-
-    assert.equal(result.updatedEmail, 'mina.rmg@example.com');
   });
 });
 
@@ -153,7 +95,7 @@ describe('validateAndPrepareLocalPasswordChange', () => {
         validateAndPrepareLocalPasswordChange({
           currentUserId: DEMO_WORKER_ID,
           currentEmail: DEMO_WORKER_EMAIL,
-          currentPassword: 'password123',
+          currentPassword: '',
           newPassword: 'newpassword123',
           registeredAccounts: baseAccounts,
         }),
@@ -167,7 +109,7 @@ describe('validateAndPrepareLocalPasswordChange', () => {
         validateAndPrepareLocalPasswordChange({
           currentUserId: 'worker-100',
           currentEmail: 'sumi@example.com',
-          currentPassword: 'secret123',
+          currentPassword: '',
           newPassword: '12345',
           registeredAccounts: baseAccounts,
         }),
@@ -175,40 +117,23 @@ describe('validateAndPrepareLocalPasswordChange', () => {
     );
   });
 
-  it('rejects wrong current password', () => {
+  it('rejects local password storage with AUTH_PROVIDER_REQUIRED', () => {
     assert.throws(
       () =>
         validateAndPrepareLocalPasswordChange({
           currentUserId: 'worker-100',
           currentEmail: 'sumi@example.com',
-          currentPassword: 'bad',
+          currentPassword: '',
           newPassword: 'newStrongPass9!',
           registeredAccounts: baseAccounts,
         }),
-      /WRONG_CURRENT_PASSWORD/
+      /AUTH_PROVIDER_REQUIRED/
     );
   });
 
-  it('updates password for matching userId even after email change', () => {
-    const { updatedAccounts } = validateAndPrepareLocalPasswordChange({
-      currentUserId: 'worker-100',
-      currentEmail: 'sumi.updated@example.com',
-      currentPassword: 'secret123',
-      newPassword: 'newStrongPass9!',
-      registeredAccounts: baseAccounts.map((acc) =>
-        acc.userId === 'worker-100' ? { ...acc, email: 'sumi.updated@example.com' } : acc
-      ),
-    });
-
-    assert.equal(updatedAccounts.find((a) => a.userId === 'worker-100')?.password, 'newStrongPass9!');
-  });
-
-  it('reports whether local account has an existing password', () => {
-    assert.equal(doesLocalAccountHavePassword(baseAccounts, 'worker-100', 'sumi@example.com'), true);
-    assert.equal(
-      doesLocalAccountHavePassword(baseAccounts, 'worker-google-1', 'google.worker@betonhisab.bd'),
-      false
-    );
+  it('always reports false for local password storage', () => {
+    assert.equal(doesLocalAccountHavePassword(baseAccounts, 'worker-100', 'sumi@example.com'), false);
+    assert.equal(doesLocalAccountHavePassword(baseAccounts, DEMO_WORKER_ID, DEMO_WORKER_EMAIL), false);
   });
 });
 

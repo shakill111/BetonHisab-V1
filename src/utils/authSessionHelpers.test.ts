@@ -1,14 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEMO_SESSION_STORAGE_KEY,
   DEMO_WORKER_EMAIL,
   DEMO_WORKER_ID,
+  type StorageLike,
   buildCleanSignedOutState,
   buildDemoSessionState,
+  canMutateSupabaseForUser,
+  clearDemoSessionState,
   createDefaultPersistedState,
+  getSessionKind,
   isDemoUserId,
+  isFreshAuthEpoch,
+  loadDemoSessionState,
+  saveDemoSessionState,
+  scrubLegacyAccountCredentials,
   shouldClearOnSupabaseSignedOut,
+  stripSensitiveFieldsForStorage,
 } from './authSessionHelpers';
+
+function createMemoryStorage(): StorageLike & { store: Map<string, string> } {
+  const store = new Map<string, string>();
+  return {
+    store,
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+    removeItem: (key) => {
+      store.delete(key);
+    },
+  };
+}
+
+test('createDefaultPersistedState contains zero hardcoded passwords or demo credential rows', () => {
+  const defaults = createDefaultPersistedState();
+  assert.equal(defaults.registeredAccounts.length, 0);
+  const serialized = JSON.stringify(defaults);
+  assert.equal(serialized.includes('password123'), false);
+  assert.equal(serialized.includes('"password"'), false);
+});
 
 test('buildCleanSignedOutState wipes real user profile, logs, notifications, and custom companies', () => {
   const realUserId = '11111111-1111-4111-8111-111111111111';
@@ -171,6 +203,7 @@ test('buildDemoSessionState isolates Demo Worker from prior real account even wi
   assert.equal(demo.user?.id, DEMO_WORKER_ID);
   assert.equal(demo.user?.email, DEMO_WORKER_EMAIL);
   assert.equal(demo.hasCompletedProfile, true);
+  assert.equal(demo.registeredAccounts.length, 0);
   assert.equal(demo.profile.id, DEMO_WORKER_ID);
   assert.equal(demo.profile.worker_id, 'DKL-2024-4082');
   assert.equal(demo.profile.full_name, 'রহিমা আক্তার / Rahima Akter');
@@ -191,16 +224,138 @@ test('buildDemoSessionState isolates Demo Worker from prior real account even wi
   assert.equal(demo.notifications.length, 3);
   assert.equal(demo.paySlips[0].basic_salary, 17000);
   assert.equal(demo.paySlips[0].net_salary, 19351.94);
-  // All current-month demo attendance dates must strictly precede today (2026-12-11)
   assert.equal(
     demo.attendance.every((a) => a.date < '2026-12-11'),
     true
   );
 });
 
-test('shouldClearOnSupabaseSignedOut protects active Demo Worker session from late Supabase SIGNED_OUT events', () => {
+test('shouldClearOnSupabaseSignedOut and canMutateSupabaseForUser protect Demo and enforce UUID identity', () => {
+  const realUuid = '11111111-1111-4111-8111-111111111111';
   assert.equal(isDemoUserId(DEMO_WORKER_ID), true);
+  assert.equal(getSessionKind(null), 'anonymous');
+  assert.equal(getSessionKind(DEMO_WORKER_ID), 'demo');
+  assert.equal(getSessionKind(realUuid), 'authenticated');
+
   assert.equal(shouldClearOnSupabaseSignedOut(DEMO_WORKER_ID), false);
-  assert.equal(shouldClearOnSupabaseSignedOut('11111111-1111-4111-8111-111111111111'), true);
+  assert.equal(shouldClearOnSupabaseSignedOut(realUuid), true);
   assert.equal(shouldClearOnSupabaseSignedOut(null), true);
+
+  assert.equal(canMutateSupabaseForUser(DEMO_WORKER_ID, true), false);
+  assert.equal(canMutateSupabaseForUser('worker-local-99', true), false);
+  assert.equal(canMutateSupabaseForUser('123456789', true), false);
+  assert.equal(canMutateSupabaseForUser(null, true), false);
+  assert.equal(canMutateSupabaseForUser(realUuid, false), false);
+  assert.equal(canMutateSupabaseForUser(realUuid, true), true);
+});
+
+test('scrubLegacyAccountCredentials strips plaintext passwords and token fields without copying them', () => {
+  const legacy = [
+    {
+      email: DEMO_WORKER_EMAIL,
+      password: 'password123',
+      role: 'worker',
+      hasCompletedProfile: true,
+      userId: DEMO_WORKER_ID,
+    },
+    {
+      email: ' SUMI@example.com ',
+      password: 'myPlaintextPassword!',
+      passwordHash: 'fakehash',
+      accessToken: 'secret-token',
+      refreshToken: 'secret-refresh',
+      role: 'worker',
+      hasCompletedProfile: true,
+      userId: 'worker-100',
+      gender: 'female',
+    },
+  ];
+
+  const scrubbed = scrubLegacyAccountCredentials(legacy);
+
+  assert.equal(scrubbed.removedPlaintextPasswords, true);
+  assert.equal(scrubbed.removedSensitiveFields, true);
+  assert.deepEqual(scrubbed.affectedNonDemoEmails, ['sumi@example.com']);
+  assert.equal(scrubbed.accounts.length, 1);
+  assert.equal(scrubbed.accounts[0].email, 'sumi@example.com');
+  assert.equal(scrubbed.accounts[0].gender, 'female');
+
+  const serialized = JSON.stringify(scrubbed.accounts);
+  assert.equal(serialized.includes('myPlaintextPassword'), false);
+  assert.equal(serialized.includes('password'), false);
+  assert.equal(serialized.includes('secret-token'), false);
+  assert.equal(serialized.includes('secret-refresh'), false);
+  assert.equal(serialized.includes(DEMO_WORKER_EMAIL), false);
+});
+
+test('stripSensitiveFieldsForStorage removes unexpected credential fields before localStorage write', () => {
+  const base = createDefaultPersistedState();
+  const dirty = {
+    ...base,
+    registeredAccounts: [
+      {
+        email: 'worker@example.com',
+        role: 'worker' as const,
+        hasCompletedProfile: false,
+        password: 'leaked-password',
+      } as unknown as (typeof base.registeredAccounts)[number],
+    ],
+  };
+
+  const clean = stripSensitiveFieldsForStorage(dirty);
+  assert.equal(JSON.stringify(clean).includes('leaked-password'), false);
+  assert.equal(JSON.stringify(clean).includes('"password"'), false);
+});
+
+test('Demo sessionStorage persistence isolates demo state, rejects real user writes, and recovers from corruption', () => {
+  const sessionStore = createMemoryStorage();
+  const base = createDefaultPersistedState();
+  const demo = buildDemoSessionState(base, 'en', '2026-12', '2026-12-11');
+
+  // Real user state must never be saved into Demo storage
+  const realState = {
+    ...base,
+    user: {
+      id: '11111111-1111-4111-8111-111111111111',
+      email: 'real@example.com',
+      role: 'worker' as const,
+      language_pref: 'bn' as const,
+    },
+  };
+  assert.equal(saveDemoSessionState(sessionStore, realState), false);
+  assert.equal(sessionStore.getItem(DEMO_SESSION_STORAGE_KEY), null);
+
+  // Demo state saves and restores cleanly
+  assert.equal(saveDemoSessionState(sessionStore, demo), true);
+  const loaded = loadDemoSessionState(sessionStore, base, 'en', '2026-12', '2026-12-11');
+  assert.equal(loaded.recoveredFromCorruption, false);
+  assert.equal(loaded.state?.user?.id, DEMO_WORKER_ID);
+
+  // Corrupted JSON recovers cleanly into fresh demo sandbox
+  sessionStore.setItem(DEMO_SESSION_STORAGE_KEY, '{not-valid-json');
+  const recovered = loadDemoSessionState(sessionStore, base, 'bn', '2026-12', '2026-12-11');
+  assert.equal(recovered.recoveredFromCorruption, true);
+  assert.equal(recovered.state?.user?.id, DEMO_WORKER_ID);
+  assert.equal(recovered.state?.profile.worker_id, 'DKL-2024-4082');
+
+  // Tampered snapshot claiming a non-demo user ID is rejected and reset
+  sessionStore.setItem(
+    DEMO_SESSION_STORAGE_KEY,
+    JSON.stringify({
+      ...demo,
+      user: { ...demo.user, id: '11111111-1111-4111-8111-111111111111' },
+    })
+  );
+  const recoveredFromTamper = loadDemoSessionState(sessionStore, base, 'bn', '2026-12', '2026-12-11');
+  assert.equal(recoveredFromTamper.recoveredFromCorruption, true);
+  assert.equal(recoveredFromTamper.state?.user?.id, DEMO_WORKER_ID);
+
+  // Clearing demo removes sandbox completely
+  clearDemoSessionState(sessionStore);
+  assert.equal(sessionStore.getItem(DEMO_SESSION_STORAGE_KEY), null);
+});
+
+test('isFreshAuthEpoch invalidates stale async operations after account switch', () => {
+  assert.equal(isFreshAuthEpoch(1, 1), true);
+  assert.equal(isFreshAuthEpoch(1, 2), false);
 });

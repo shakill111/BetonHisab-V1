@@ -37,6 +37,9 @@ export const LoginPage: React.FC = () => {
     signUp,
     signInWithGoogle,
     requestPasswordReset,
+    enterDemoMode,
+    legacyPasswordNotice,
+    dismissLegacyPasswordNotice,
     isSupabaseReady,
   } = useApp();
   const navigate = useNavigate();
@@ -114,8 +117,11 @@ export const LoginPage: React.FC = () => {
       toast.success(t('auth.loginSuccess'));
       navigate(result.hasProfile ? '/' : '/onboarding', { replace: true });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (rawMsg.includes('not confirmed')) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const lower = rawMsg.toLowerCase();
+      if (rawMsg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
+      } else if (lower.includes('not confirmed')) {
         toast.error(t('auth.emailNotConfirmedError'), { duration: 5000 });
       } else {
         toast.error(t('auth.wrongCredentials'));
@@ -159,8 +165,12 @@ export const LoginPage: React.FC = () => {
         navigate('/onboarding', { replace: true });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('auth.invalidCreds');
-      toast.error(msg);
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
+      } else {
+        toast.error(rawMsg || t('auth.invalidCreds'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -181,8 +191,12 @@ export const LoginPage: React.FC = () => {
       toast.success(t('auth.resetSent'));
       switchMode('login');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('auth.invalidCreds');
-      toast.error(msg);
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
+      } else {
+        toast.error(rawMsg || t('auth.invalidCreds'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -192,26 +206,27 @@ export const LoginPage: React.FC = () => {
     setSubmitting(true);
     try {
       await signInWithGoogle();
-      if (!isSupabaseReady) {
-        toast.success(t('auth.signupSuccess'));
-        navigate('/onboarding', { replace: true });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
+      } else {
+        toast.error(t('auth.googleError'));
       }
-    } catch {
-      toast.error(t('auth.googleError'));
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleQuickDemoWorker = async () => {
+    if (submitting) return;
     setSubmitting(true);
     try {
-      await signIn({
-        email: 'rahima.worker@betonhisab.bd',
-        isQuickDemo: true,
-      });
-      toast.success(t('auth.loginSuccess'));
+      await enterDemoMode();
+      toast.success(t('demo.enteredToast'));
       navigate('/', { replace: true });
+    } catch {
+      toast.error(t('demo.enterFailed'));
     } finally {
       setSubmitting(false);
     }
@@ -269,6 +284,25 @@ export const LoginPage: React.FC = () => {
 
         {/* Right Immersive Auth Card */}
         <div className="rounded-3xl glossy-card p-6 sm:p-8 flex flex-col justify-center overflow-hidden">
+          {legacyPasswordNotice && (
+            <div
+              role="status"
+              className="mb-4 rounded-2xl border border-[#FFB86C]/45 bg-[#FF8A24]/10 p-3 text-xs font-bold leading-relaxed text-[#9A4200] dark:text-[#FFCA95] flex items-start justify-between gap-2.5"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{t('auth.legacyPasswordRemovedNotice')}</span>
+              </div>
+              <button
+                type="button"
+                onClick={dismissLegacyPasswordNotice}
+                className="shrink-0 text-[11px] font-extrabold underline underline-offset-2 hover:opacity-80"
+              >
+                {t('auth.dismissNotice')}
+              </button>
+            </div>
+          )}
+
           {mode !== 'forgot' && (
             <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] mb-5">
               <button
@@ -725,15 +759,20 @@ export const LoginPage: React.FC = () => {
                   <span>{t('auth.continueWithGoogle')}</span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={handleQuickDemoWorker}
-                  className="w-full min-h-[44px] rounded-2xl bg-[#090D0A] dark:bg-[var(--bg-surface-2)] border border-[#28312A] dark:border-[#B8FF35]/40 px-3 py-2 text-[13px] font-extrabold text-[#B8FF35] hover:border-[#B8FF35] active:scale-95 transition-all flex items-center justify-center gap-1.5"
-                >
-                  <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{t('auth.demoWorkerBtn')}</span>
-                </button>
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={handleQuickDemoWorker}
+                    className="w-full min-h-[44px] rounded-2xl bg-[#090D0A] dark:bg-[var(--bg-surface-2)] border border-[#28312A] dark:border-[#B8FF35]/40 px-3 py-2 text-[13px] font-extrabold text-[#B8FF35] hover:border-[#B8FF35] active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t('auth.demoWorkerBtn')}</span>
+                  </button>
+                  <p className="text-[11px] text-center text-[var(--text-muted)] leading-snug px-1">
+                    {t('demo.loginEntryHint')}
+                  </p>
+                </div>
 
                 <PWAInstallButton />
               </div>

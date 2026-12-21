@@ -79,7 +79,10 @@
     "loginSuccess": "Welcome back! Signed in successfully.",
     "resetSent": "Password reset link sent to your email.",
     "googleError": "Could not start Google sign-in.",
-    "localModeNotice": "Offline-first storage active. Connect Supabase keys in .env to enable cloud sync."
+    "localModeNotice": "Offline-first storage active. Connect Supabase keys in .env to enable cloud sync.",
+    "authProviderRequired": "Real account sign-in, signup, and password changes require Supabase Auth configuration. You can explore safely with Demo Mode meanwhile.",
+    "legacyPasswordRemovedNotice": "For your security, an old locally stored password was removed from this browser. Please sign in with your real account when cloud authentication is connected.",
+    "dismissNotice": "Dismiss"
   },
   "demo": {
     "kicker": "Demo Account · Sample Data",
@@ -88,7 +91,7 @@
     "benefit1": "Tailored calculation using your own factory, 2026 wage grade, basic pay, and OT rate",
     "benefit2": "Permanently save daily attendance, overtime, allowances, and monthly pay slips",
     "benefit3": "Cloud backup lets you restore all your salary records on any new phone",
-    "resetNote": "Note: Any test edits made in Demo Mode are temporary and reset when you sign out.",
+    "resetNote": "Note: Any test edits made in Demo Mode stay isolated in this browser tab and reset when you reset or sign out.",
     "signUpCta": "Create Real Account (Sign Up)",
     "sidebarSignUpCta": "Create Real Account",
     "loginCta": "Already have an account? Login",
@@ -97,7 +100,13 @@
     "stripCta": "Sign Up",
     "sidebarStatus": "Active session: Demo Account (Sample)",
     "idBadge": "Demo Account (Sample)",
-    "dashboardSubtitle": "Demo Account · Sample Profile"
+    "dashboardSubtitle": "Demo Account · Sample Profile",
+    "loginEntryHint": "Instant sandbox with fictional sample data — no account or password required.",
+    "enteredToast": "Entered Demo Mode with sample data.",
+    "resetBtn": "Reset Demo Data",
+    "resetSuccessToast": "Demo data reset to the original sample records.",
+    "exitBtn": "Exit Demo",
+    "enterFailed": "Could not start Demo Mode. Please try again."
   },
   "onboarding": {
     "stepLabel": "Step {{current}} of {{total}}",

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, CheckCircle2, Eye, Info, LogIn, UserPlus } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Eye, Info, LogIn, RotateCcw, UserPlus } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { useOverlayHistory } from '../context/OverlayHistoryContext';
@@ -12,11 +13,17 @@ interface DemoAccountBannerProps {
 export const DemoAccountBanner: React.FC<DemoAccountBannerProps> = ({ variant }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { isDemoAccount, signOut } = useApp();
+  const { isDemoAccount, resetDemoData, signOut } = useApp();
   const overlayHistory = useOverlayHistory();
   const [switching, setSwitching] = useState(false);
 
   if (!isDemoAccount) return null;
+
+  const handleResetDemo = () => {
+    if (switching) return;
+    resetDemoData();
+    toast.success(t('demo.resetSuccessToast'));
+  };
 
   const handleGoToAuth = async (targetMode: 'signup' | 'login') => {
     if (switching) return;
@@ -52,15 +59,27 @@ export const DemoAccountBanner: React.FC<DemoAccountBannerProps> = ({ variant })
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={switching}
-          onClick={() => void handleGoToAuth('signup')}
-          className="min-h-[40px] self-start sm:self-center shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl liquid-neon-btn px-3.5 py-1.5 text-xs font-extrabold whitespace-nowrap"
-        >
-          <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>{t('demo.stripCta')}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
+          <button
+            type="button"
+            disabled={switching}
+            onClick={handleResetDemo}
+            className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl glossy-subcard px-3 py-1.5 text-xs font-extrabold text-[var(--text-primary)] whitespace-nowrap hover:border-[var(--border-strong)] active:scale-95 transition-all disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-accent-neon shrink-0" aria-hidden="true" />
+            <span>{t('demo.resetBtn')}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={switching}
+            onClick={() => void handleGoToAuth('signup')}
+            className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl liquid-neon-btn px-3.5 py-1.5 text-xs font-extrabold whitespace-nowrap disabled:opacity-50"
+          >
+            <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{t('demo.stripCta')}</span>
+          </button>
+        </div>
       </section>
     );
   }
@@ -117,26 +136,38 @@ export const DemoAccountBanner: React.FC<DemoAccountBannerProps> = ({ variant })
         <span>{t('demo.resetNote')}</span>
       </p>
 
-      <div className="pt-3 border-t border-[var(--border-subtle)] grid grid-cols-2 gap-2 sm:gap-2.5">
-        <button
-          type="button"
-          disabled={switching}
-          onClick={() => void handleGoToAuth('signup')}
-          className="min-h-[46px] min-w-0 rounded-2xl liquid-neon-btn px-2.5 sm:px-4 py-2 text-[11px] sm:text-[13px] font-extrabold leading-tight inline-flex items-center justify-center gap-1.5 text-center"
-        >
-          <UserPlus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{t('demo.signUpCta')}</span>
-          <ArrowRight className="hidden sm:inline-block w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-        </button>
+      <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+        <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
+          <button
+            type="button"
+            disabled={switching}
+            onClick={() => void handleGoToAuth('signup')}
+            className="min-h-[46px] min-w-0 rounded-2xl liquid-neon-btn px-2.5 sm:px-4 py-2 text-[11px] sm:text-[13px] font-extrabold leading-tight inline-flex items-center justify-center gap-1.5 text-center disabled:opacity-50"
+          >
+            <UserPlus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{t('demo.signUpCta')}</span>
+            <ArrowRight className="hidden sm:inline-block w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            disabled={switching}
+            onClick={() => void handleGoToAuth('login')}
+            className="min-h-[46px] min-w-0 rounded-2xl glossy-subcard px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-[13px] font-extrabold leading-tight text-[var(--text-primary)] hover:border-[var(--border-strong)] active:scale-95 transition-all inline-flex items-center justify-center gap-1.5 text-center disabled:opacity-50"
+          >
+            <LogIn className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-accent-neon shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{t('demo.loginCta')}</span>
+          </button>
+        </div>
 
         <button
           type="button"
           disabled={switching}
-          onClick={() => void handleGoToAuth('login')}
-          className="min-h-[46px] min-w-0 rounded-2xl glossy-subcard px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-[13px] font-extrabold leading-tight text-[var(--text-primary)] hover:border-[var(--border-strong)] active:scale-95 transition-all inline-flex items-center justify-center gap-1.5 text-center"
+          onClick={handleResetDemo}
+          className="w-full min-h-[40px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/70 px-3 py-1.5 text-xs font-extrabold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] active:scale-[0.99] transition-all inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
         >
-          <LogIn className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-accent-neon shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{t('demo.loginCta')}</span>
+          <RotateCcw className="w-3.5 h-3.5 text-accent-neon shrink-0" aria-hidden="true" />
+          <span>{t('demo.resetBtn')}</span>
         </button>
       </div>
     </section>

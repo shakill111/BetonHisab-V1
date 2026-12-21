@@ -41,12 +41,13 @@ export function findLocalAccount(
 }
 
 export function doesLocalAccountHavePassword(
-  accounts: LocalRegisteredAccount[],
-  currentUserId: string | null | undefined,
-  currentEmail: string | null | undefined
+  _accounts: LocalRegisteredAccount[],
+  _currentUserId: string | null | undefined,
+  _currentEmail: string | null | undefined
 ): boolean {
-  const account = findLocalAccount(accounts, currentUserId, currentEmail);
-  return Boolean(account?.password && account.password.length > 0);
+  // Local password storage has been removed for security.
+  // Account passwords are managed exclusively by Supabase Auth.
+  return false;
 }
 
 export function validateAndPrepareLocalEmailChange(params: {
@@ -74,35 +75,8 @@ export function validateAndPrepareLocalEmailChange(params: {
     throw new Error('SAME_EMAIL');
   }
 
-  const activeAccount = findLocalAccount(
-    params.registeredAccounts,
-    params.currentUserId,
-    cleanCurrentEmail
-  );
-
-  if (activeAccount?.password && activeAccount.password !== params.currentPassword) {
-    throw new Error('WRONG_CURRENT_PASSWORD');
-  }
-
-  const hasCollision = params.registeredAccounts.some((acc) => {
-    if (acc === activeAccount) return false;
-    return acc.email.trim().toLowerCase() === cleanNewEmail;
-  });
-
-  if (hasCollision) {
-    throw new Error('EMAIL_ALREADY_EXISTS');
-  }
-
-  const updatedAccounts = activeAccount
-    ? params.registeredAccounts.map((acc) =>
-        acc === activeAccount ? { ...acc, email: cleanNewEmail } : acc
-      )
-    : params.registeredAccounts;
-
-  return {
-    updatedEmail: cleanNewEmail,
-    updatedAccounts,
-  };
+  // Real email updates require an authenticated Supabase Auth session.
+  throw new Error('AUTH_PROVIDER_REQUIRED');
 }
 
 export function validateAndPrepareLocalPasswordChange(params: {
@@ -122,25 +96,8 @@ export function validateAndPrepareLocalPasswordChange(params: {
     throw new Error('PASSWORD_TOO_SHORT');
   }
 
-  const activeAccount = findLocalAccount(
-    params.registeredAccounts,
-    params.currentUserId,
-    params.currentEmail
-  );
-
-  if (activeAccount?.password && activeAccount.password !== params.currentPassword) {
-    throw new Error('WRONG_CURRENT_PASSWORD');
-  }
-
-  const updatedAccounts = activeAccount
-    ? params.registeredAccounts.map((acc) =>
-        acc === activeAccount ? { ...acc, password: params.newPassword } : acc
-      )
-    : params.registeredAccounts;
-
-  return {
-    updatedAccounts,
-  };
+  // Plaintext password storage and custom client-side password hashing are disallowed.
+  throw new Error('AUTH_PROVIDER_REQUIRED');
 }
 
 export function buildAccountBackupPayload(params: {

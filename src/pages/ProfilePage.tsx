@@ -557,6 +557,8 @@ export const ProfilePage: React.FC = () => {
         toast.error(t('profile.emailAlreadyExistsError'));
       } else if (msg === 'DEMO_ACCOUNT_IMMUTABLE') {
         toast.error(t('profile.demoSecurityNotice'));
+      } else if (msg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
       } else {
         toast.error(msg || t('profile.wrongCurrentPass'));
       }
@@ -599,6 +601,8 @@ export const ProfilePage: React.FC = () => {
         toast.error(t('auth.shortPasswordError'));
       } else if (msg === 'DEMO_ACCOUNT_IMMUTABLE') {
         toast.error(t('profile.demoSecurityNotice'));
+      } else if (msg === 'AUTH_PROVIDER_REQUIRED') {
+        toast.error(t('auth.authProviderRequired'), { duration: 5500 });
       } else {
         toast.error(msg || t('profile.wrongCurrentPass'));
       }

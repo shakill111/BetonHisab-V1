@@ -31,6 +31,7 @@ import { SettlementResultCard } from '../components/SettlementResultCard';
 import { SmartDateInput } from '../components/SmartDateInput';
 import { useApp } from '../context/AppContext';
 import { resolveDesignationLabel } from '../data/rmgReference';
+import { isDemoUserId } from '../utils/authSessionHelpers';
 import {
   calculateGrossFromGrade,
   calculateHourlyOtRate,
@@ -94,10 +95,20 @@ function getSettlementPrefsKey(userId?: string): string {
   return `bh_settlement_prefs_v1_${userId || 'guest'}`;
 }
 
+function getSettlementPrefsStorage(userId?: string): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return isDemoUserId(userId) ? window.sessionStorage : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function readSettlementPrefs(userId?: string): PersistedSettlementPrefs {
   try {
-    if (typeof window === 'undefined') return {};
-    const raw = window.localStorage.getItem(getSettlementPrefsKey(userId));
+    const store = getSettlementPrefsStorage(userId);
+    if (!store) return {};
+    const raw = store.getItem(getSettlementPrefsKey(userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const prefs: PersistedSettlementPrefs = {};
@@ -315,7 +326,10 @@ export const FinalSettlementPage: React.FC = () => {
         leaveDivisor,
         leaveMaxCap,
       };
-      window.localStorage.setItem(getSettlementPrefsKey(user?.id), JSON.stringify(payload));
+      getSettlementPrefsStorage(user?.id)?.setItem(
+        getSettlementPrefsKey(user?.id),
+        JSON.stringify(payload)
+      );
     } catch {
       // Ignore storage quota/private mode errors safely
     }

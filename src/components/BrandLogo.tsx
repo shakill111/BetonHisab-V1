@@ -1,8 +1,6 @@
 import React from 'react';
 
 export const BETONHISAB_ICON_SRC = '/brand-logo.png';
-export const BETONHISAB_LOCKUP_SRC =
-  '/assets/aistudio/64b22390-f687-11f1-b7b1-9d7aa7cbd28f__1__58d953ef.png';
 
 interface BrandLogoProps {
   size?: number;

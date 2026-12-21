@@ -74,22 +74,29 @@ import {
 } from '../utils/profileHydrationHelpers';
 import {
   type PersistedAppState,
+  APP_STATE_STORAGE_KEY,
+  DEMO_WORKER_ID,
+  LEGACY_STORAGE_KEY,
   buildCleanSignedOutState,
   buildDemoSessionState,
+  canMutateSupabaseForUser,
+  clearDemoSessionState,
   createDefaultNotificationPrefs,
   createDefaultPersistedState,
   isDemoUserId,
+  isFreshAuthEpoch,
+  loadDemoSessionState,
+  saveDemoSessionState,
+  scrubLegacyAccountCredentials,
   shouldClearOnSupabaseSignedOut,
+  stripSensitiveFieldsForStorage,
 } from '../utils/authSessionHelpers';
 import {
   doesLocalAccountHavePassword,
-  validateAndPrepareLocalEmailChange,
-  validateAndPrepareLocalPasswordChange,
 } from '../utils/accountSecurityHelpers';
 import { isValidEmailAddress } from '../utils/passwordStrength';
 
-const STORAGE_KEY = 'betonhisab_rmg_state_v2';
-const LEGACY_STORAGE_KEY = 'shromikmate_rmg_state_v2';
+const STORAGE_KEY = APP_STATE_STORAGE_KEY;
 type PersistedState = PersistedAppState;
 
 const VALID_NOTIFICATION_TYPES: ReadonlySet<NotificationType> = new Set([
@@ -140,15 +147,60 @@ function normalizeNotification(raw: unknown): AppNotification | null {
   };
 }
 
-function loadInitialState(): PersistedState {
+interface InitialLoadResult {
+  state: PersistedState;
+  legacyPasswordRemoved: boolean;
+}
+
+function getSafeSessionStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearDemoSettlementPrefs(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(`bh_settlement_prefs_v1_${DEMO_WORKER_ID}`);
+      window.localStorage.removeItem(`bh_settlement_prefs_v1_${DEMO_WORKER_ID}`);
+    }
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+function loadInitialState(): InitialLoadResult {
   const defaultState = createDefaultPersistedState();
+  const sessionStore = getSafeSessionStorage();
+  let legacyPasswordRemoved = false;
 
   try {
-    const raw =
-      localStorage.getItem(STORAGE_KEY) ??
-      localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (!raw) return defaultState;
+    const rawCurrent = localStorage.getItem(STORAGE_KEY);
+    const rawLegacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+    const raw = rawCurrent ?? rawLegacy;
+
+    if (!raw) {
+      const demoLoaded = loadDemoSessionState(
+        sessionStore,
+        defaultState,
+        'bn',
+        getCurrentMonthYear(),
+        getTodayIsoDate()
+      );
+      return {
+        state: demoLoaded.state ?? defaultState,
+        legacyPasswordRemoved: false,
+      };
+    }
+
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const scrubResult = scrubLegacyAccountCredentials(parsed.registeredAccounts);
+    if (scrubResult.affectedNonDemoEmails.length > 0) {
+      legacyPasswordRemoved = true;
+    }
+
     const dismissedSet = new Set(
       Array.isArray(parsed.dismissedNotificationIds) ? parsed.dismissedNotificationIds : []
     );
@@ -169,10 +221,6 @@ function loadInitialState(): PersistedState {
           role: 'worker',
         }
       : null;
-
-    const sanitizedAccounts = parsed.registeredAccounts?.length
-      ? parsed.registeredAccounts.map((acc) => ({ ...acc, role: 'worker' as UserRole }))
-      : defaultState.registeredAccounts;
 
     const parsedProfile = parsed.profile;
     const inferredScheduleId: WageScheduleId = 'rmg-2026';
@@ -204,7 +252,7 @@ function loadInitialState(): PersistedState {
       ...defaultState,
       ...parsed,
       user: sanitizedUser,
-      registeredAccounts: sanitizedAccounts,
+      registeredAccounts: scrubResult.accounts,
       profile: hydratedProfile,
       companies: parsed.companies?.length ? parsed.companies : defaultState.companies,
       grades: scheduleGrades,
@@ -236,14 +284,70 @@ function loadInitialState(): PersistedState {
           : defaultState.holidayCompensationTarget,
     };
 
-    // Never keep leftover real-user profile/records cached while signed out
-    if (!sanitizedUser) {
-      return buildCleanSignedOutState(hydrated);
+    // Always delete legacy storage key after migration/scrub so old passwords cannot linger.
+    if (rawLegacy !== null) {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
     }
 
-    return hydrated;
+    // If an older build stored Demo Worker inside localStorage, migrate it into isolated sessionStorage.
+    if (isDemoUserId(sanitizedUser?.id)) {
+      const migratedDemo = buildDemoSessionState(
+        defaultState,
+        sanitizedUser?.language_pref ?? 'bn',
+        getCurrentMonthYear(),
+        getTodayIsoDate()
+      );
+      saveDemoSessionState(sessionStore, migratedDemo);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildCleanSignedOutState(defaultState)));
+      return {
+        state: migratedDemo,
+        legacyPasswordRemoved,
+      };
+    }
+
+    // If legacy non-Supabase local password account was present, never auto-trust it after scrubbing.
+    if (
+      sanitizedUser &&
+      !isUuid(sanitizedUser.id) &&
+      (scrubResult.removedPlaintextPasswords || !isSupabaseConfigured)
+    ) {
+      const clean = buildCleanSignedOutState(hydrated);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(stripSensitiveFieldsForStorage(clean)));
+      return {
+        state: clean,
+        legacyPasswordRemoved: legacyPasswordRemoved || scrubResult.removedPlaintextPasswords,
+      };
+    }
+
+    if (scrubResult.removedSensitiveFields) {
+      const scrubbedState = sanitizedUser ? stripSensitiveFieldsForStorage(hydrated) : buildCleanSignedOutState(hydrated);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(scrubbedState));
+    }
+
+    // Never keep leftover real-user profile/records cached while signed out
+    if (!sanitizedUser) {
+      const demoLoaded = loadDemoSessionState(
+        sessionStore,
+        hydrated,
+        'bn',
+        getCurrentMonthYear(),
+        getTodayIsoDate()
+      );
+      return {
+        state: demoLoaded.state ?? buildCleanSignedOutState(hydrated),
+        legacyPasswordRemoved,
+      };
+    }
+
+    return {
+      state: hydrated,
+      legacyPasswordRemoved,
+    };
   } catch {
-    return defaultState;
+    return {
+      state: defaultState,
+      legacyPasswordRemoved: false,
+    };
   }
 }
 
@@ -289,6 +393,10 @@ interface AppContextValue {
   }>;
   changePassword: (params: { currentPassword: string; newPassword: string }) => Promise<void>;
   isSupabaseReady: boolean;
+  legacyPasswordNotice: boolean;
+  dismissLegacyPasswordNotice: () => void;
+  enterDemoMode: () => Promise<void>;
+  resetDemoData: () => void;
   signIn: (params: {
     email: string;
     password?: string;
@@ -403,18 +511,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [authLoading, setAuthLoading] = useState<boolean>(
     Boolean(isSupabaseConfigured && supabase)
   );
+  const initialLoadRef = useRef<InitialLoadResult | null>(null);
+  if (!initialLoadRef.current) {
+    initialLoadRef.current = loadInitialState();
+  }
+
+  const [legacyPasswordNotice, setLegacyPasswordNotice] = useState<boolean>(
+    initialLoadRef.current.legacyPasswordRemoved
+  );
+  const dismissLegacyPasswordNotice = useCallback(() => {
+    setLegacyPasswordNotice(false);
+  }, []);
+
   const [state, setState] = useState<PersistedState>(() => {
-    const loaded = loadInitialState();
+    const loaded = initialLoadRef.current!.state;
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const autostart = params.get('autostart');
       if (autostart === '1' && !loaded.user) {
-        return buildDemoSessionState(
+        const demoState = buildDemoSessionState(
           loaded,
           'bn',
           getCurrentMonthYear(),
           getTodayIsoDate()
         );
+        saveDemoSessionState(getSafeSessionStorage(), demoState);
+        return demoState;
       }
     }
     return loaded;
@@ -422,6 +544,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const stateRef = useRef<PersistedState>(state);
   stateRef.current = state;
+  const authEpochRef = useRef<number>(0);
   const completedProfileUidRef = useRef<string | null>(null);
   const profileMutationSeqRef = useRef<number>(0);
   const pendingProfileSyncUidRef = useRef<string | null>(null);
@@ -439,7 +562,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (isDemoUserId(state.user?.id)) {
+        // Strictly isolate Demo Mode edits inside sessionStorage; never pollute real-user localStorage.
+        saveDemoSessionState(getSafeSessionStorage(), state);
+        return;
+      }
+      if (!state.user) {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify(stripSensitiveFieldsForStorage(buildCleanSignedOutState(state)))
+        );
+        return;
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(stripSensitiveFieldsForStorage(state)));
     } catch {
       // Ignore storage quota issues
     }
@@ -462,8 +597,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const hydrateFromSession = async (
       uid: string,
       email: string,
-      userMetadata?: unknown
+      userMetadata?: unknown,
+      expectedEpoch?: number
     ) => {
+      const hydrateEpoch = expectedEpoch ?? authEpochRef.current;
       const startSeq = profileMutationSeqRef.current;
       try {
         const [
@@ -480,10 +617,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           sb.from('helplines').select('*'),
         ]);
 
-        if (!active) return;
+        if (!active || !isFreshAuthEpoch(hydrateEpoch, authEpochRef.current)) return;
         if (userRow?.is_banned) {
+          authEpochRef.current += 1;
+          clearDemoSessionState(getSafeSessionStorage());
           await sb.auth.signOut();
-          setState((prev) => ({ ...prev, user: null }));
+          setState((prev) => buildCleanSignedOutState(prev));
           return;
         }
 
@@ -519,7 +658,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           sb.from('leave_policy_settings').select('*').eq('user_id', uid).maybeSingle(),
         ]);
 
-        if (!active) return;
+        if (!active || !isFreshAuthEpoch(hydrateEpoch, authEpochRef.current)) return;
         const meta = parseProfileMeta(userMetadata);
 
         setState((prev) => {
@@ -708,20 +847,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const bootstrapSession = async () => {
+      const startEpoch = authEpochRef.current;
       try {
         const { data, error } = await sb.auth.getSession();
+        if (!active || !isFreshAuthEpoch(startEpoch, authEpochRef.current)) return;
         if (error) {
           notifyNetworkFailure();
           return;
         }
         const sessionUser = data.session?.user;
         if (sessionUser) {
+          clearDemoSessionState(getSafeSessionStorage());
           await hydrateFromSession(
             sessionUser.id,
             sessionUser.email ?? '',
-            sessionUser.user_metadata
+            sessionUser.user_metadata,
+            startEpoch
           );
         } else if (isUuid(stateRef.current.user?.id)) {
+          authEpochRef.current += 1;
           setState((prev) => buildCleanSignedOutState(prev));
         }
       } catch {
@@ -742,16 +886,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!shouldClearOnSupabaseSignedOut(stateRef.current.user?.id)) {
           return;
         }
+        authEpochRef.current += 1;
         completedProfileUidRef.current = null;
         pendingProfileSyncUidRef.current = null;
+        clearDemoSessionState(getSafeSessionStorage());
         setState((prev) => buildCleanSignedOutState(prev));
         return;
       }
       if (session?.user) {
+        const prevUserId = stateRef.current.user?.id;
+        // Switching from Demo or another account starts a new epoch to discard stale async results.
+        if (prevUserId !== session.user.id) {
+          authEpochRef.current += 1;
+          if (isDemoUserId(prevUserId)) {
+            clearDemoSessionState(getSafeSessionStorage());
+            clearDemoSettlementPrefs();
+          }
+        }
+        const eventEpoch = authEpochRef.current;
         await hydrateFromSession(
           session.user.id,
           session.user.email ?? '',
-          session.user.user_metadata
+          session.user.user_metadata,
+          eventEpoch
         );
       }
     });
@@ -784,6 +941,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ]
   );
 
+  const enterDemoMode = useCallback(async () => {
+    const startEpoch = ++authEpochRef.current;
+    completedProfileUidRef.current = null;
+    pendingProfileSyncUidRef.current = null;
+    profileMutationSeqRef.current += 1;
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData.session) {
+          const { error: signOutError } = await supabase.auth.signOut();
+          if (signOutError) {
+            // Proceed into isolated demo sandbox locally, but clear any lingering real state.
+            console.warn('Supabase signOut warning during Demo entry:', signOutError.message);
+          }
+        }
+      } catch {
+        // Ignore network errors while switching to offline Demo Mode
+      }
+    }
+
+    if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) return;
+
+    clearDemoSettlementPrefs();
+    setState((prev) => {
+      const nextState = buildDemoSessionState(
+        buildCleanSignedOutState(prev),
+        language,
+        getCurrentMonthYear(),
+        getTodayIsoDate()
+      );
+      stateRef.current = nextState;
+      saveDemoSessionState(getSafeSessionStorage(), nextState);
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify(stripSensitiveFieldsForStorage(buildCleanSignedOutState(prev)))
+        );
+      } catch {
+        // Ignore storage quota issues
+      }
+      return nextState;
+    });
+  }, [language]);
+
+  const resetDemoData = useCallback(() => {
+    if (!isDemoUserId(stateRef.current.user?.id)) return;
+    authEpochRef.current += 1;
+    completedProfileUidRef.current = null;
+    pendingProfileSyncUidRef.current = null;
+    profileMutationSeqRef.current += 1;
+    clearDemoSettlementPrefs();
+    clearDemoSessionState(getSafeSessionStorage());
+    setState((prev) => {
+      const nextState = buildDemoSessionState(
+        buildCleanSignedOutState(prev),
+        prev.user?.language_pref ?? language,
+        getCurrentMonthYear(),
+        getTodayIsoDate()
+      );
+      stateRef.current = nextState;
+      saveDemoSessionState(getSafeSessionStorage(), nextState);
+      return nextState;
+    });
+  }, [language]);
+
   const signIn = useCallback(
     async ({
       email,
@@ -794,113 +1017,76 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       password?: string;
       isQuickDemo?: boolean;
     }): Promise<{ hasProfile: boolean; role: UserRole }> => {
+      if (isQuickDemo) {
+        await enterDemoMode();
+        return { hasProfile: true, role: 'worker' };
+      }
+
       const cleanEmail = email.trim().toLowerCase();
 
-      if (isSupabaseConfigured && supabase && !isQuickDemo && password) {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password,
-        });
-        if (error) {
-          throw new Error(error.message);
-        }
-        const uid = data.user.id;
-        const meta = parseProfileMeta(data.user.user_metadata);
-        const { data: prof } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', uid)
-          .maybeSingle();
-
-        const hasProfile = Boolean(prof || meta?.completed);
-        if (hasProfile) {
-          completedProfileUidRef.current = uid;
-        }
-        profileMutationSeqRef.current += 1;
-
-        setState((prev) => {
-          const isSameUser = prev.user?.id === uid || prev.profile?.id === uid;
-          const baseState = isSameUser ? prev : buildCleanSignedOutState(prev);
-          const nextProfile = mergeHydratedProfile({
-            uid,
-            dbProfile: (prof as Record<string, unknown> | null) ?? null,
-            meta,
-            localProfile: isSameUser ? prev.profile : null,
-            preferLocalOrMeta:
-              pendingProfileSyncUidRef.current === uid || meta?.db_synced === false,
-          });
-          return {
-            ...baseState,
-            user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
-            hasCompletedProfile: hasProfile,
-            profile: nextProfile,
-          };
-        });
-        return { hasProfile, role: 'worker' };
+      if (!isSupabaseConfigured || !supabase) {
+        throw new Error('AUTH_PROVIDER_REQUIRED');
       }
 
-      if (!isQuickDemo) {
-        const found = state.registeredAccounts.find((a) => a.email === cleanEmail);
-        if (!found || found.password !== password) {
-          throw new Error('INVALID_CREDENTIALS');
-        }
-        const hasProfile = found.hasCompletedProfile;
-        const localUid = found.userId ?? `worker-local-${cleanEmail}`;
-        if (isDemoUserId(localUid)) {
-          setState((prev) =>
-            buildDemoSessionState(prev, language, getCurrentMonthYear(), getTodayIsoDate())
-          );
-          return { hasProfile: true, role: 'worker' };
-        }
-        setState((prev) => {
-          const isSameUser = prev.profile.id === localUid;
-          const blankWithGender: WorkerProfile = {
-            ...createBlankProfile(localUid),
-            gender: normalizeGender(found.gender),
-          };
-          return {
-            ...(isSameUser ? prev : buildCleanSignedOutState(prev)),
-            user: {
-              id: localUid,
-              email: cleanEmail,
-              role: 'worker',
-              language_pref: language,
-            },
-            hasCompletedProfile: hasProfile,
-            profile: isSameUser ? prev.profile : blankWithGender,
-          };
-        });
-        return { hasProfile, role: 'worker' };
+      if (!password) {
+        throw new Error('INVALID_CREDENTIALS');
       }
 
-      completedProfileUidRef.current = null;
-      pendingProfileSyncUidRef.current = null;
+      const startEpoch = ++authEpochRef.current;
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+      if (error || !data.user) {
+        throw new Error(error?.message || 'INVALID_CREDENTIALS');
+      }
+      if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
+        return { hasProfile: false, role: 'worker' };
+      }
+
+      // Leaving any Demo sandbox into a real account never merges sample records.
+      clearDemoSessionState(getSafeSessionStorage());
+      clearDemoSettlementPrefs();
+
+      const uid = data.user.id;
+      const meta = parseProfileMeta(data.user.user_metadata);
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', uid)
+        .maybeSingle();
+
+      if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
+        return { hasProfile: false, role: 'worker' };
+      }
+
+      const hasProfile = Boolean(prof || meta?.completed);
+      if (hasProfile) {
+        completedProfileUidRef.current = uid;
+      }
       profileMutationSeqRef.current += 1;
 
-      if (isSupabaseConfigured && supabase) {
-        try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          if (sessionData.session) {
-            await supabase.auth.signOut();
-          }
-        } catch {
-          // Ignore network errors while switching to offline Demo Worker mode
-        }
-      }
-
       setState((prev) => {
-        const nextState = buildDemoSessionState(
-          prev,
-          language,
-          getCurrentMonthYear(),
-          getTodayIsoDate()
-        );
-        stateRef.current = nextState;
-        return nextState;
+        const isSameUser = prev.user?.id === uid || prev.profile?.id === uid;
+        const baseState = isSameUser && !isDemoUserId(prev.user?.id) ? prev : buildCleanSignedOutState(prev);
+        const nextProfile = mergeHydratedProfile({
+          uid,
+          dbProfile: (prof as Record<string, unknown> | null) ?? null,
+          meta,
+          localProfile: isSameUser && !isDemoUserId(prev.user?.id) ? prev.profile : null,
+          preferLocalOrMeta:
+            pendingProfileSyncUidRef.current === uid || meta?.db_synced === false,
+        });
+        return {
+          ...baseState,
+          user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
+          hasCompletedProfile: hasProfile,
+          profile: nextProfile,
+        };
       });
-      return { hasProfile: true, role: 'worker' };
+      return { hasProfile, role: 'worker' };
     },
-    [language, state.registeredAccounts]
+    [enterDemoMode, language]
   );
 
   const signUp = useCallback(
@@ -916,161 +1102,129 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const cleanEmail = email.trim().toLowerCase();
       const normalizedGender = normalizeGender(gender);
 
-      if (isSupabaseConfigured && supabase) {
-        const { data, error } = await supabase.auth.signUp({
-          email: cleanEmail,
-          password,
-          options: normalizedGender ? { data: { gender: normalizedGender } } : undefined,
-        });
-        if (error) {
-          throw new Error(error.message);
-        }
-        if (!data.session || !data.user) {
-          return { needsEmailConfirmation: true };
-        }
-        const uid = data.user.id;
-        completedProfileUidRef.current = null;
-        profileMutationSeqRef.current += 1;
+      if (!isSupabaseConfigured || !supabase) {
+        throw new Error('AUTH_PROVIDER_REQUIRED');
+      }
 
-        try {
-          await supabase.from('users').upsert(
-            {
-              id: uid,
-              email: cleanEmail,
-              role: 'worker',
-              language_pref: language,
-            },
-            { onConflict: 'id' }
-          );
-        } catch {
-          // Allow onboarding to proceed even if public.users upsert fails momentarily
-        }
-
-        setState((prev) => ({
-          ...buildCleanSignedOutState(prev),
-          user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
-          hasCompletedProfile: false,
-          profile: {
-            ...createBlankProfile(uid),
-            gender: normalizedGender,
-          },
-        }));
+      const startEpoch = ++authEpochRef.current;
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: normalizedGender ? { data: { gender: normalizedGender } } : undefined,
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
+      if (!data.session || !data.user) {
+        return { needsEmailConfirmation: true };
+      }
+      if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
         return { needsEmailConfirmation: false };
       }
 
-      const newUserId = `worker-${Date.now()}`;
+      clearDemoSessionState(getSafeSessionStorage());
+      clearDemoSettlementPrefs();
+
+      const uid = data.user.id;
       completedProfileUidRef.current = null;
       profileMutationSeqRef.current += 1;
-      setState((prev) => {
-        const cleanBase = buildCleanSignedOutState(prev);
-        const withoutExisting = prev.registeredAccounts.filter((a) => a.email !== cleanEmail);
-        return {
-          ...cleanBase,
-          user: {
-            id: newUserId,
+
+      try {
+        const { error: userRowError } = await supabase.from('users').upsert(
+          {
+            id: uid,
             email: cleanEmail,
             role: 'worker',
             language_pref: language,
           },
-          hasCompletedProfile: false,
-          registeredAccounts: [
-            ...withoutExisting,
-            {
-              email: cleanEmail,
-              password,
-              role: 'worker',
-              hasCompletedProfile: false,
-              userId: newUserId,
-              gender: normalizedGender,
-            },
-          ],
-          profile: {
-            ...createBlankProfile(newUserId),
-            gender: normalizedGender,
-          },
-        };
-      });
+          { onConflict: 'id' }
+        );
+        if (userRowError) {
+          console.warn('public.users upsert warning during signup:', userRowError.message);
+        }
+      } catch {
+        // Allow onboarding to proceed even if public.users upsert fails momentarily
+      }
+
+      if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
+        return { needsEmailConfirmation: false };
+      }
+
+      setState((prev) => ({
+        ...buildCleanSignedOutState(prev),
+        user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
+        hasCompletedProfile: false,
+        profile: {
+          ...createBlankProfile(uid),
+          gender: normalizedGender,
+        },
+      }));
       return { needsEmailConfirmation: false };
     },
     [language]
   );
 
   const signInWithGoogle = useCallback(async () => {
-    if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: window.location.origin,
-        },
-      });
-      if (error) {
-        throw new Error(error.message);
-      }
-      return;
+    if (!isSupabaseConfigured || !supabase) {
+      throw new Error('AUTH_PROVIDER_REQUIRED');
     }
 
-    // Local preview fallback when Supabase OAuth credentials are not configured yet
-    const googleEmail = 'google.worker@betonhisab.bd';
-    const existing = state.registeredAccounts.find((a) => a.email === googleEmail);
-    const uid = existing?.userId ?? `worker-google-${Date.now()}`;
+    clearDemoSessionState(getSafeSessionStorage());
+    clearDemoSettlementPrefs();
+    authEpochRef.current += 1;
 
-    setState((prev) => {
-      const isSameUser = prev.profile.id === uid;
-      const baseState = isSameUser ? prev : buildCleanSignedOutState(prev);
-      return {
-        ...baseState,
-        user: {
-          id: uid,
-          email: googleEmail,
-          role: 'worker',
-          language_pref: language,
-        },
-        hasCompletedProfile: existing ? existing.hasCompletedProfile : false,
-        registeredAccounts: existing
-          ? prev.registeredAccounts
-          : [
-              ...prev.registeredAccounts,
-              {
-                email: googleEmail,
-                password: '',
-                role: 'worker',
-                hasCompletedProfile: false,
-                userId: uid,
-              },
-            ],
-        profile: isSameUser ? prev.profile : createBlankProfile(uid),
-      };
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: window.location.origin,
+      },
     });
-  }, [language, state.registeredAccounts]);
+    if (error) {
+      throw new Error(error.message);
+    }
+  }, []);
 
   const requestPasswordReset = useCallback(async (email: string) => {
     const cleanEmail = email.trim().toLowerCase();
-    if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: window.location.origin,
-      });
-      if (error) {
-        throw new Error(error.message);
-      }
+    if (!isSupabaseConfigured || !supabase) {
+      throw new Error('AUTH_PROVIDER_REQUIRED');
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo: window.location.origin,
+    });
+    if (error) {
+      throw new Error(error.message);
     }
   }, []);
 
   const signOut = useCallback(async () => {
+    authEpochRef.current += 1;
     completedProfileUidRef.current = null;
     pendingProfileSyncUidRef.current = null;
     profileMutationSeqRef.current += 1;
-    if (isSupabaseConfigured && supabase) {
+    const wasDemo = isDemoUserId(stateRef.current.user?.id);
+
+    if (isSupabaseConfigured && supabase && !wasDemo) {
       try {
-        await supabase.auth.signOut();
+        const { error } = await supabase.auth.signOut();
+        if (error) {
+          console.warn('Supabase signOut warning:', error.message);
+        }
       } catch {
-        // Ignore network errors on sign out
+        // Ignore network errors on sign out so private local state is always cleared
       }
     }
+
+    clearDemoSessionState(getSafeSessionStorage());
+    if (wasDemo) {
+      clearDemoSettlementPrefs();
+    }
+
     setState((prev) => {
       const nextState = buildCleanSignedOutState(prev);
       stateRef.current = nextState;
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stripSensitiveFieldsForStorage(nextState)));
       } catch {
         // Ignore storage quota issues
       }
@@ -1083,12 +1237,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       i18n.changeLanguage(lang);
       document.documentElement.lang = lang;
       const uid = state.user?.id;
-      if (isSupabaseConfigured && supabase && isUuid(uid)) {
+      if (supabase && canMutateSupabaseForUser(uid, isSupabaseConfigured)) {
         supabase
           .from('users')
           .update({ language_pref: lang })
-          .eq('id', uid)
-          .then(() => undefined);
+          .eq('id', uid!)
+          .then(({ error }) => {
+            if (error) {
+              console.warn('language_pref update failed:', error.message);
+            }
+          });
       }
       setState((prev) => ({
         ...prev,
@@ -1260,12 +1418,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return nextState;
       });
 
-      if (isSupabaseConfigured && supabase && isUuid(userId)) {
+      const opEpoch = authEpochRef.current;
+      if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
         try {
           const { data: sessionRes } = await supabase.auth.getSession();
+          if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           const activeSessionUser = sessionRes.session?.user;
           if (activeSessionUser?.id === userId) {
-            await supabase.from('users').upsert(
+            const { error: userUpsertErr } = await supabase.from('users').upsert(
               {
                 id: userId,
                 email: activeSessionUser.email ?? curState.user?.email ?? '',
@@ -1274,6 +1434,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
               { onConflict: 'id' }
             );
+            if (userUpsertErr) {
+              console.warn('public.users upsert failed during onboarding:', userUpsertErr.message);
+            }
             const profilePayload = buildSupabaseProfilePayload(nextProfile);
             let { error: profileError } = await supabase
               .from('profiles')
@@ -1284,6 +1447,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 .from('profiles')
                 .upsert(fallbackPayload, { onConflict: 'id' }));
             }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
             const dbSynced = !profileError;
             if (profileError) {
               notifyNetworkFailure();
@@ -1291,12 +1455,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               pendingProfileSyncUidRef.current = null;
             }
             profileMutationSeqRef.current += 1;
-            await supabase.auth.updateUser({
+            const { error: metaErr } = await supabase.auth.updateUser({
               data: {
                 gender: normalizeGender(nextProfile.gender),
                 sm_profile_meta: extractProfileMeta(nextProfile, true, { dbSynced }),
               },
             });
+            if (metaErr) {
+              notifyNetworkFailure();
+            }
           }
         } catch {
           notifyNetworkFailure();
@@ -1368,12 +1535,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return nextState;
       });
 
-      if (isSupabaseConfigured && supabase && isUuid(nextProfileSnapshot.id)) {
+      const opEpoch = authEpochRef.current;
+      if (supabase && canMutateSupabaseForUser(nextProfileSnapshot.id, isSupabaseConfigured)) {
         try {
           const { data: sessionRes } = await supabase.auth.getSession();
+          if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
           const activeSessionUser = sessionRes.session?.user;
           if (activeSessionUser?.id === nextProfileSnapshot.id) {
-            await supabase.from('users').upsert(
+            const { error: userUpsertErr } = await supabase.from('users').upsert(
               {
                 id: nextProfileSnapshot.id,
                 email: activeSessionUser.email ?? curState.user?.email ?? '',
@@ -1382,6 +1551,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
               { onConflict: 'id' }
             );
+            if (userUpsertErr) {
+              console.warn('public.users upsert failed during profile update:', userUpsertErr.message);
+            }
             const profilePayload = buildSupabaseProfilePayload(nextProfileSnapshot);
             let { error: profileError } = await supabase
               .from('profiles')
@@ -1392,6 +1564,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 .from('profiles')
                 .upsert(fallbackPayload, { onConflict: 'id' }));
             }
+            if (!isFreshAuthEpoch(opEpoch, authEpochRef.current)) return;
             const dbSynced = !profileError;
             if (profileError) {
               notifyNetworkFailure();
@@ -1399,12 +1572,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               pendingProfileSyncUidRef.current = null;
             }
             profileMutationSeqRef.current += 1;
-            await supabase.auth.updateUser({
+            const { error: metaErr } = await supabase.auth.updateUser({
               data: {
                 gender: normalizeGender(nextProfileSnapshot.gender),
                 sm_profile_meta: extractProfileMeta(nextProfileSnapshot, true, { dbSynced }),
               },
             });
+            if (metaErr) {
+              notifyNetworkFailure();
+            }
           }
         } catch {
           notifyNetworkFailure();
@@ -2796,83 +2972,77 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('SAME_EMAIL');
       }
 
-      if (isSupabaseConfigured && supabase && isUuid(state.user?.id)) {
-        const uid = state.user.id;
-        const { data: userData } = await supabase.auth.getUser();
-        const hasEmailIdentity = Boolean(
-          userData?.user?.identities?.some((identity) => identity.provider === 'email')
-        );
+      if (!supabase || !canMutateSupabaseForUser(state.user?.id, isSupabaseConfigured)) {
+        throw new Error('AUTH_PROVIDER_REQUIRED');
+      }
 
-        if (hasEmailIdentity && cleanCurrentEmail) {
-          if (!currentPassword) {
-            throw new Error('WRONG_CURRENT_PASSWORD');
-          }
-          const { error: reauthError } = await supabase.auth.signInWithPassword({
-            email: cleanCurrentEmail,
-            password: currentPassword,
-          });
-          if (reauthError) {
-            throw new Error('WRONG_CURRENT_PASSWORD');
-          }
+      const opEpoch = authEpochRef.current;
+      const uid = state.user!.id;
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      if (userErr) {
+        throw new Error(userErr.message);
+      }
+      const hasEmailIdentity = Boolean(
+        userData?.user?.identities?.some((identity) => identity.provider === 'email')
+      );
+
+      if (hasEmailIdentity && cleanCurrentEmail) {
+        if (!currentPassword) {
+          throw new Error('WRONG_CURRENT_PASSWORD');
         }
-
-        const { data, error } = await supabase.auth.updateUser({
-          email: cleanNewEmail,
+        const { error: reauthError } = await supabase.auth.signInWithPassword({
+          email: cleanCurrentEmail,
+          password: currentPassword,
         });
-        if (error) {
-          const lower = error.message.toLowerCase();
-          if (lower.includes('already') || lower.includes('registered') || lower.includes('exists')) {
-            throw new Error('EMAIL_ALREADY_EXISTS');
-          }
-          throw new Error(error.message);
+        if (reauthError) {
+          throw new Error('WRONG_CURRENT_PASSWORD');
         }
+      }
 
-        const confirmedImmediately = data.user?.email?.trim().toLowerCase() === cleanNewEmail;
-        if (confirmedImmediately) {
-          try {
-            await supabase.from('users').update({ email: cleanNewEmail }).eq('id', uid);
-          } catch {
-            // Non-blocking sync to public.users
+      const { data, error } = await supabase.auth.updateUser({
+        email: cleanNewEmail,
+      });
+      if (error) {
+        const lower = error.message.toLowerCase();
+        if (lower.includes('already') || lower.includes('registered') || lower.includes('exists')) {
+          throw new Error('EMAIL_ALREADY_EXISTS');
+        }
+        throw new Error(error.message);
+      }
+
+      const confirmedImmediately = data.user?.email?.trim().toLowerCase() === cleanNewEmail;
+      if (confirmedImmediately) {
+        try {
+          const { error: syncErr } = await supabase
+            .from('users')
+            .update({ email: cleanNewEmail })
+            .eq('id', uid);
+          if (syncErr) {
+            console.warn('public.users email sync warning:', syncErr.message);
           }
+        } catch {
+          // Non-blocking sync to public.users
+        }
+        if (isFreshAuthEpoch(opEpoch, authEpochRef.current)) {
           setState((prev) => ({
             ...prev,
-            user: prev.user ? { ...prev.user, email: cleanNewEmail } : prev.user,
+            user: prev.user && prev.user.id === uid ? { ...prev.user, email: cleanNewEmail } : prev.user,
           }));
-          return {
-            needsEmailConfirmation: false,
-            updatedEmail: cleanNewEmail,
-            pendingEmail: null,
-          };
         }
-
         return {
-          needsEmailConfirmation: true,
-          updatedEmail: cleanCurrentEmail,
-          pendingEmail: cleanNewEmail,
+          needsEmailConfirmation: false,
+          updatedEmail: cleanNewEmail,
+          pendingEmail: null,
         };
       }
 
-      const { updatedEmail, updatedAccounts } = validateAndPrepareLocalEmailChange({
-        currentUserId: state.user?.id,
-        currentEmail: state.user?.email,
-        newEmail: cleanNewEmail,
-        currentPassword,
-        registeredAccounts: state.registeredAccounts,
-      });
-
-      setState((prev) => ({
-        ...prev,
-        user: prev.user ? { ...prev.user, email: updatedEmail } : prev.user,
-        registeredAccounts: updatedAccounts,
-      }));
-
       return {
-        needsEmailConfirmation: false,
-        updatedEmail,
-        pendingEmail: null,
+        needsEmailConfirmation: true,
+        updatedEmail: cleanCurrentEmail,
+        pendingEmail: cleanNewEmail,
       };
     },
-    [state.registeredAccounts, state.user?.email, state.user?.id]
+    [state.user?.email, state.user?.id]
   );
 
   const changePassword = useCallback(
@@ -2885,47 +3055,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('PASSWORD_TOO_SHORT');
       }
 
-      if (isSupabaseConfigured && supabase && isUuid(state.user?.id)) {
-        const cleanCurrentEmail = (state.user?.email ?? '').trim().toLowerCase();
-        const { data: userData } = await supabase.auth.getUser();
-        const hasEmailIdentity = Boolean(
-          userData?.user?.identities?.some((identity) => identity.provider === 'email')
-        );
-
-        if (hasEmailIdentity && cleanCurrentEmail) {
-          if (!currentPassword) {
-            throw new Error('WRONG_CURRENT_PASSWORD');
-          }
-          const { error: reauthError } = await supabase.auth.signInWithPassword({
-            email: cleanCurrentEmail,
-            password: currentPassword,
-          });
-          if (reauthError) {
-            throw new Error('WRONG_CURRENT_PASSWORD');
-          }
-        }
-
-        const { error } = await supabase.auth.updateUser({ password: newPassword });
-        if (error) {
-          throw new Error(error.message);
-        }
-        return;
+      if (!supabase || !canMutateSupabaseForUser(state.user?.id, isSupabaseConfigured)) {
+        throw new Error('AUTH_PROVIDER_REQUIRED');
       }
 
-      const { updatedAccounts } = validateAndPrepareLocalPasswordChange({
-        currentUserId: state.user?.id,
-        currentEmail: state.user?.email,
-        currentPassword,
-        newPassword,
-        registeredAccounts: state.registeredAccounts,
-      });
+      const cleanCurrentEmail = (state.user?.email ?? '').trim().toLowerCase();
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      if (userErr) {
+        throw new Error(userErr.message);
+      }
+      const hasEmailIdentity = Boolean(
+        userData?.user?.identities?.some((identity) => identity.provider === 'email')
+      );
 
-      setState((prev) => ({
-        ...prev,
-        registeredAccounts: updatedAccounts,
-      }));
+      if (hasEmailIdentity && cleanCurrentEmail) {
+        if (!currentPassword) {
+          throw new Error('WRONG_CURRENT_PASSWORD');
+        }
+        const { error: reauthError } = await supabase.auth.signInWithPassword({
+          email: cleanCurrentEmail,
+          password: currentPassword,
+        });
+        if (reauthError) {
+          throw new Error('WRONG_CURRENT_PASSWORD');
+        }
+      }
+
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        throw new Error(error.message);
+      }
     },
-    [state.registeredAccounts, state.user?.email, state.user?.id]
+    [state.user?.email, state.user?.id]
   );
 
   const value = useMemo<AppContextValue>(
@@ -2964,6 +3125,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       changeEmail,
       changePassword,
       isSupabaseReady: isSupabaseConfigured,
+      legacyPasswordNotice,
+      dismissLegacyPasswordNotice,
+      enterDemoMode,
+      resetDemoData,
       signIn,
       signUp,
       signInWithGoogle,
@@ -3012,14 +3177,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteLeaveAdjustment,
       deleteLeaveRecord,
       deleteLeaveRule,
+      dismissLegacyPasswordNotice,
       dismissNotification,
+      enterDemoMode,
       hasAccountPassword,
       language,
+      legacyPasswordNotice,
       markAllNotificationsRead,
       markNotificationRead,
       markQuickAttendance,
       requestPasswordReset,
       requestPushPermission,
+      resetDemoData,
       resolvedGrades,
       saveLeaveRule,
       savePaySlip,
