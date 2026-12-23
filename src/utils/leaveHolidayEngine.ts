@@ -14,6 +14,7 @@ import type {
   LeaveStatus,
   LeaveType,
   OvertimeRecord,
+  WorkerAgeCategory,
 } from '../types/rmg';
 import {
   calculateServiceTenure,
@@ -48,9 +49,12 @@ export const DEFAULT_WEEKLY_OFF_DAY = 5; // Friday (0=Sun ... 5=Fri, 6=Sat)
 export function createDefaultLeavePolicySettings(): LeavePolicySettings {
   return {
     establishment_type: 'factory',
+    worker_age_category: 'adult',
     weekly_off_day: DEFAULT_WEEKLY_OFF_DAY,
-    earned_leave_divisor: 14,
+    earned_leave_divisor: 18,
     earned_leave_max_cap: 40,
+    earned_leave_divisor_is_custom: false,
+    earned_leave_max_cap_is_custom: false,
     maternity_entitlement_days: 120,
     festival_holiday_entitlement_days: 13,
     reserve_pending_balance: false,
@@ -119,32 +123,6 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
     verification_note_bn: 'প্রতি পঞ্জিকা বর্ষে ১৪ দিন সবেতন; সাধারণত নিবন্ধিত চিকিৎসকের সনদ প্রয়োজন। পরবর্তী বছরে জমা হয় না।',
   },
   {
-    id: 'rule-annual-2026',
-    leave_type: 'annual',
-    label_en: 'Earned / Annual Leave (EL)',
-    label_bn: 'অর্জিত / বাৎসরিক ছুটি (EL)',
-    source_type: 'statutory',
-    is_paid: true,
-    annual_entitlement: 0,
-    accrual_method: 'per_workday',
-    accrual_rate: 14,
-    min_service_months: 12,
-    carry_forward_allowed: true,
-    max_accumulation: 40,
-    encashment_eligible: true,
-    requires_medical_doc: false,
-    partial_day_allowed: true,
-    effective_from: '2026-04-10',
-    effective_to: null,
-    is_active: true,
-    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
-    legal_source: 'Bangladesh Labour (Amendment) Act, 2026 (Act No. 43 of 2026)',
-    legal_section: 'Sec. 117(2)(a) & Sec. 119',
-    verification_status: 'secondary_verified_pending_gazette',
-    verification_note_en: 'Effective 10 April 2026 (Act No. 43 of 2026): Factory adult Earned Leave accrues at 1 day per 14 workdays after 1 year continuous service (cap 40d; 60d commercial/refused under Sec. 117(7)). Commercial/shop/road transport remain 1:18, tea plantation 1:22, newspaper 1:11. All rates remain editable.',
-    verification_note_bn: '১০ এপ্রিল ২০২৬ থেকে কার্যকর (২০২৬ সনের ৪৩ নং আইন): ১ বছর চাকরির পর কারখানার প্রাপ্তবয়স্ক শ্রমিকরা প্রতি ১৪ কর্মদিবসে ১ দিন অর্জিত ছুটি পান (সর্বোচ্চ ৪০ দিন; বাণিজ্যিক/বাতিলকৃত ৬০ দিন)। বাণিজ্যিক/দোকান/পরিবহন ১:১৮, চা-বাগান ১:২২ ও সংবাদপত্র ১:১১। সব হার প্রয়োজনে পরিবর্তনযোগ্য।',
-  },
-  {
     id: 'rule-annual-2006',
     leave_type: 'annual',
     label_en: 'Earned / Annual Leave (EL)',
@@ -161,14 +139,14 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
     requires_medical_doc: false,
     partial_day_allowed: true,
     effective_from: '2006-10-11',
-    effective_to: '2026-04-09',
+    effective_to: null,
     is_active: true,
     establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
-    legal_source: 'Bangladesh Labour Act, 2006 (Pre-2026 Amendment)',
+    legal_source: 'Bangladesh Labour Act, 2006 (Sec. 117(1) Adult / Sec. 117(2) Adolescent)',
     legal_section: 'Sec. 117 & Sec. 119',
     verification_status: 'secondary_verified_pending_gazette',
-    verification_note_en: 'Pre-amendment BLA 2006 rule (through 9 April 2026): 1 day per 18 workdays (factory/commercial/shop/transport), 1:22 (tea plantation), 1:11 (newspaper) after 1 year continuous service. Cap 40d (factory) or 60d (commercial/refused).',
-    verification_note_bn: 'সংশোধন-পূর্ব ২০০৬ শ্রম আইন (৯ এপ্রিল ২০২৬ পর্যন্ত): ১ বছর চাকরির পর প্রতি ১৮ কর্মদিবসে ১ দিন (কারখানা/বাণিজ্যিক/দোকান/পরিবহন), চা-বাগান ১:২২ ও সংবাদপত্র ১:১১। সর্বোচ্চ ৪০ দিন (কারখানা) বা ৬০ দিন (বাণিজ্যিক/বাতিলকৃত)।',
+    verification_note_en: 'Adult workers (Sec. 117(1)): 1 day per 18 workdays (factory/commercial/shop/road transport), 1:22 (tea plantation), 1:11 (newspaper) after 1 year continuous service. Ordinary cap (Sec. 117(5)): 40d (factory/road transport), 60d (tea/shop/commercial/industrial); newspaper/custom configurable. Adolescent workers (Sec. 117(2)): select adolescent category in Policy Settings (1:14/1:15 factory, 1:14 commercial/shop, 1:18 tea; caps 60d/80d). Refused leave (Sec. 117(7)) is preserved beyond the ordinary cap.',
+    verification_note_bn: 'প্রাপ্তবয়স্ক শ্রমিক (ধারা ১১৭(১)): ১ বছর চাকরির পর প্রতি ১৮ কর্মদিবসে ১ দিন (কারখানা/বাণিজ্যিক/দোকান/পরিবহন), চা-বাগান ১:২২, সংবাদপত্র ১:১১। সাধারণ সীমা (ধারা ১১৭(৫)): ৪০ দিন (কারখানা/পরিবহন), ৬০ দিন (চা-বাগান/দোকান/বাণিজ্যিক/শিল্প); সংবাদপত্র/কাস্টম পরিবর্তনযোগ্য। কিশোর শ্রমিক (ধারা ১১৭(২)): নীতি সেটিংস থেকে আলাদাভাবে নির্বাচনযোগ্য (কারখানা ১:১৪/১:১৫, দোকান/বাণিজ্যিক ১:১৪, চা-বাগান ১:১৮; সীমা ৬০/৮০ দিন)। না-মঞ্জুরকৃত ছুটি (ধারা ১১৭(৭)) সাধারণ সীমার বাইরে সংরক্ষিত থাকে।',
   },
   {
     id: 'rule-maternity-2026',
@@ -328,29 +306,150 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
   },
 ];
 
+/**
+ * Authoritative statutory Earned Leave accrual divisor under BLA Sec. 117(1) (adult)
+ * and Sec. 117(2) (adolescent). Defaults strictly to 'adult' so adult workers are never
+ * silently given the adolescent rate.
+ */
 export function getDefaultAccrualDivisorForEstablishment(
-  establishmentType: EstablishmentType
+  establishmentType: EstablishmentType,
+  ageCategory: WorkerAgeCategory = 'adult'
 ): number {
+  if (ageCategory === 'adolescent') {
+    switch (establishmentType) {
+      case 'factory':
+        return 14; // Sec. 117(2) factory adolescent (note: BLA 2006 text cites 1:15; 2026 Act refs cite 1:14 — editable)
+      case 'commercial_industrial':
+      case 'shop':
+        return 14; // Sec. 117(2)(b)
+      case 'tea_plantation':
+        return 18; // Sec. 117(2)(c)
+      case 'newspaper':
+        return 11;
+      case 'road_transport':
+      case 'custom':
+      default:
+        return 18;
+    }
+  }
+
   switch (establishmentType) {
-    case 'factory':
-      return 14;
     case 'tea_plantation':
-      return 22;
+      return 22; // Sec. 117(1)(b)
     case 'newspaper':
-      return 11;
+      return 11; // Sec. 117(1)(c)
+    case 'factory':
     case 'commercial_industrial':
     case 'shop':
     case 'road_transport':
     case 'custom':
     default:
-      return 18;
+      return 18; // Sec. 117(1)(a)
   }
 }
 
+/**
+ * Returns true when BLA Sec. 117(5)/(6) explicitly prescribes a statutory ordinary EL cap.
+ * Newspaper and custom establishments require user/policy confirmation rather than a guessed cap.
+ */
+export function isStatutoryEarnedLeaveCapDefined(establishmentType: EstablishmentType): boolean {
+  return (
+    establishmentType === 'factory' ||
+    establishmentType === 'road_transport' ||
+    establishmentType === 'tea_plantation' ||
+    establishmentType === 'shop' ||
+    establishmentType === 'commercial_industrial'
+  );
+}
+
+/**
+ * Authoritative statutory ordinary Earned Leave accumulation cap under BLA Sec. 117(5) (adult)
+ * and Sec. 117(6) (adolescent). Does NOT include Sec. 117(7) refused leave, which is protected
+ * separately beyond the ordinary ceiling.
+ */
 export function getDefaultEarnedLeaveCapForEstablishment(
-  establishmentType: EstablishmentType
+  establishmentType: EstablishmentType,
+  ageCategory: WorkerAgeCategory = 'adult'
 ): number {
-  return establishmentType === 'commercial_industrial' || establishmentType === 'shop' ? 60 : 40;
+  if (ageCategory === 'adolescent') {
+    switch (establishmentType) {
+      case 'factory':
+      case 'tea_plantation':
+        return 60; // Sec. 117(6)(a)
+      case 'commercial_industrial':
+      case 'shop':
+        return 80; // Sec. 117(6)(b)
+      case 'road_transport':
+      case 'newspaper':
+      case 'custom':
+      default:
+        return 40;
+    }
+  }
+
+  switch (establishmentType) {
+    case 'factory':
+    case 'road_transport':
+      return 40; // Sec. 117(5)(a)
+    case 'tea_plantation':
+    case 'shop':
+    case 'commercial_industrial':
+      return 60; // Sec. 117(5)(b)
+    case 'newspaper':
+    case 'custom':
+    default:
+      return 40; // Editable policy fallback; isStatutoryEarnedLeaveCapDefined() returns false
+  }
+}
+
+/**
+ * Safe, idempotent policy normalizer when loading persisted or legacy LeavePolicySettings.
+ * - Never overwrites an explicit user-configured custom divisor/cap (`*_is_custom === true`).
+ * - Syncs system-default policies (`*_is_custom === false`) to the authoritative statutory rule.
+ * - Preserves legacy rows (`*_is_custom === undefined`) untouched so a user's past choice is never
+ *   silently replaced; exposes `needsElDefaultReview` if a legacy adult factory row holds 14.
+ */
+export function normalizeLoadedLeavePolicy(
+  raw?: Partial<LeavePolicySettings> | null
+): LeavePolicySettings {
+  const defaults = createDefaultLeavePolicySettings();
+  if (!raw) return defaults;
+
+  const merged: LeavePolicySettings = {
+    ...defaults,
+    ...raw,
+    worker_age_category: raw.worker_age_category === 'adolescent' ? 'adolescent' : 'adult',
+    earned_leave_divisor_is_custom: raw.earned_leave_divisor_is_custom,
+    earned_leave_max_cap_is_custom: raw.earned_leave_max_cap_is_custom,
+  };
+
+  const ageCategory = merged.worker_age_category ?? 'adult';
+  const est = merged.establishment_type ?? 'factory';
+
+  if (merged.earned_leave_divisor_is_custom === false) {
+    merged.earned_leave_divisor = getDefaultAccrualDivisorForEstablishment(est, ageCategory);
+  }
+  if (merged.earned_leave_max_cap_is_custom === false) {
+    merged.earned_leave_max_cap = getDefaultEarnedLeaveCapForEstablishment(est, ageCategory);
+  }
+
+  return merged;
+}
+
+/**
+ * Detects legacy persisted policies (with no explicit custom flag) where an adult factory worker
+ * may have inherited the old incorrect 1:14 default. Does not mutate the policy.
+ */
+export function hasLegacyAdultFactoryElDivisorMismatch(
+  policy: Partial<LeavePolicySettings> | null | undefined
+): boolean {
+  if (!policy) return false;
+  return (
+    policy.establishment_type === 'factory' &&
+    (policy.worker_age_category ?? 'adult') === 'adult' &&
+    policy.earned_leave_divisor === 14 &&
+    policy.earned_leave_divisor_is_custom !== true
+  );
 }
 
 export function getWeeklyHolidayEntitlementDays(establishmentType: EstablishmentType): number {
@@ -455,18 +554,34 @@ export function resolveEffectiveLeaveRules(params: {
     if (!isRuleEffectiveForDate(base, refDate)) continue;
     const rule: LeaveCategoryRule = { ...base };
 
-    // Apply policy overrides cleanly for forward years or explicit user policy
+    // Apply policy overrides cleanly while keeping adult vs adolescent rules explicit
     if (rule.leave_type === 'annual') {
-      if (compareIsoDates(refDate, '2026-04-10') >= 0) {
+      const ageCategory: WorkerAgeCategory = policy.worker_age_category ?? 'adult';
+      const statutoryDivisor = getDefaultAccrualDivisorForEstablishment(
+        policy.establishment_type,
+        ageCategory
+      );
+      const statutoryCap = getDefaultEarnedLeaveCapForEstablishment(
+        policy.establishment_type,
+        ageCategory
+      );
+      if (policy.earned_leave_divisor_is_custom === true && policy.earned_leave_divisor > 0) {
+        rule.accrual_rate = policy.earned_leave_divisor;
+      } else if (policy.earned_leave_divisor_is_custom === false) {
+        rule.accrual_rate = statutoryDivisor;
+      } else {
+        // Legacy policy without explicit custom flag: preserve stored value rather than silently overwriting
         rule.accrual_rate =
-          policy.earned_leave_divisor > 0
-            ? policy.earned_leave_divisor
-            : getDefaultAccrualDivisorForEstablishment(policy.establishment_type);
+          policy.earned_leave_divisor > 0 ? policy.earned_leave_divisor : statutoryDivisor;
       }
-      rule.max_accumulation =
-        policy.earned_leave_max_cap > 0
-          ? policy.earned_leave_max_cap
-          : getDefaultEarnedLeaveCapForEstablishment(policy.establishment_type);
+      if (policy.earned_leave_max_cap_is_custom === true && policy.earned_leave_max_cap > 0) {
+        rule.max_accumulation = policy.earned_leave_max_cap;
+      } else if (policy.earned_leave_max_cap_is_custom === false) {
+        rule.max_accumulation = statutoryCap;
+      } else {
+        rule.max_accumulation =
+          policy.earned_leave_max_cap > 0 ? policy.earned_leave_max_cap : statutoryCap;
+      }
     } else if (rule.leave_type === 'maternity' && compareIsoDates(refDate, '2025-11-17') >= 0) {
       if (policy.maternity_entitlement_days > 0) {
         rule.annual_entitlement = policy.maternity_entitlement_days;
@@ -595,7 +710,8 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
   }
 
   const eligibleDates = new Set<string>();
-  for (const att of attendance) {
+  const uniqueAttendance = dedupeAttendanceByDate(attendance);
+  for (const att of uniqueAttendance) {
     if (!isValidIsoDateString(att.date)) continue;
     if (joinDate && isValidIsoDateString(joinDate) && compareIsoDates(att.date, joinDate) < 0) {
       continue;
@@ -648,6 +764,8 @@ export interface AuthoritativeEarnedLeaveResult {
   encashedDays: number;
   uncappedBalance: number;
   maxAccumulationCap: number;
+  refusedLeaveProtectedDays?: number;
+  effectiveCapWithRefused?: number;
   cappedAtLimit: boolean;
   remainingDays: number;
   encashableDays: number;
@@ -693,19 +811,25 @@ export function calculateAuthoritativeEarnedLeave(params: {
   const usedDays = Math.max(0, Number(params.usedDays ?? 0) || 0);
   const encashedDays = Math.max(0, Number(params.encashedDays ?? 0) || 0);
 
-  const rawTotalAvailable =
+  // Sec. 117(5)/(6) caps ONLY the ordinary accumulated balance (excluding refused leave).
+  // Sec. 117(7) preserves duly refused leave separately BEYOND the ordinary cap instead of
+  // discarding it or artificially raising the ordinary cap to 60 days for every establishment.
+  const ordinaryRaw =
     openingBalance +
     grossAccruedDays +
     carryForwardDays +
-    manualAdjustments +
-    refusedLeaveAdjustments -
+    manualAdjustments -
     usedDays -
     encashedDays;
-
-  const uncappedBalance = Math.max(0, Math.round(rawTotalAvailable * 100) / 100);
-  const effectiveCap = refusedLeaveAdjustments > 0 ? Math.max(safeCap, 60) : safeCap;
-  const cappedAtLimit = uncappedBalance > effectiveCap;
-  const remainingDays = Math.min(effectiveCap, uncappedBalance);
+  const uncappedBalance = Math.max(0, Math.round((ordinaryRaw + refusedLeaveAdjustments) * 100) / 100);
+  const ordinaryPositive = Math.max(0, Math.round(ordinaryRaw * 100) / 100);
+  const cappedOrdinary = Math.min(safeCap, ordinaryPositive);
+  const cappedAtLimit = ordinaryRaw >= 0 && ordinaryPositive > safeCap;
+  const remainingDays =
+    ordinaryRaw >= 0
+      ? Math.round((cappedOrdinary + refusedLeaveAdjustments) * 100) / 100
+      : Math.max(0, Math.round((ordinaryRaw + refusedLeaveAdjustments) * 100) / 100);
+  const effectiveCapWithRefused = Math.round((safeCap + refusedLeaveAdjustments) * 100) / 100;
   const encashableDays = params.encashmentEligible === false ? 0 : remainingDays;
 
   return {
@@ -721,7 +845,9 @@ export function calculateAuthoritativeEarnedLeave(params: {
     usedDays,
     encashedDays,
     uncappedBalance,
-    maxAccumulationCap: effectiveCap,
+    maxAccumulationCap: safeCap,
+    refusedLeaveProtectedDays: refusedLeaveAdjustments,
+    effectiveCapWithRefused,
     cappedAtLimit,
     remainingDays,
     encashableDays,

@@ -8,6 +8,7 @@ import type {
 } from '../types/rmg';
 import {
   dedupeAttendanceByDate,
+  dedupeOvertimeRecords,
   isExtraWageHolidayDutyRecord,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
@@ -137,8 +138,21 @@ export function resolveOvertimeEntryPurePay(params: {
 }
 
 /**
+ * Strict record ownership check shared across payroll, leave, payslip, and settlement engines.
+ * When `expectedUserId` is non-empty, excludes BOTH foreign AND missing `user_id` records.
+ * When `expectedUserId` is empty/undefined (unscoped standalone pure-function call), allows rows.
+ */
+export function belongsToOwner(
+  recordUserId: string | null | undefined,
+  expectedUserId?: string | null
+): boolean {
+  if (!expectedUserId) return true;
+  return recordUserId === expectedUserId;
+}
+
+/**
  * Canonical monthly leave metric aggregation shared by calculations.ts and salaryEngine.ts.
- * Enforces user_id isolation when provided, active leave statuses, half-day weighting,
+ * Enforces strict user_id isolation when provided, active leave statuses, half-day weighting,
  * and single LWP deduction (excluding dates already marked absent).
  */
 export function aggregateMonthlyLeaveMetrics(params: {
@@ -155,7 +169,7 @@ export function aggregateMonthlyLeaveMetrics(params: {
   const unpaidByDate = new Map<string, number>();
 
   for (const lv of leaves) {
-    if (userId && lv.user_id && lv.user_id !== userId) continue;
+    if (!belongsToOwner(lv.user_id, userId)) continue;
     if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
     const dates = expandLeaveDates(lv);
     const isHalfDay =
@@ -417,6 +431,331 @@ export function calculateDailyOtAmount(params: {
   };
 }
 
+export type SalaryBaseMode = 'grade_gross' | 'profile_then_grade';
+export type AttendanceBonusMode = 'zero_absence_only' | 'zero_absence_and_min_present';
+
+export interface MonthlyPayrollCoreParams {
+  monthYear: string;
+  userId?: string | null;
+  profile: WorkerProfile;
+  grade?: Pick<WageGrade, 'basic_wage' | 'house_rent' | 'medical' | 'conveyance' | 'food'>;
+  attendance: AttendanceRecord[];
+  overtime: OvertimeRecord[];
+  leaves?: LeaveRequest[];
+  holidayEvents?: HolidayEvent[];
+  weeklyOffDay?: number;
+  salaryBaseMode: SalaryBaseMode;
+  attendanceBonusMode: AttendanceBonusMode;
+  attendanceBonusMinPresentDays?: number;
+  attendanceBonusFallback?: number;
+  deductAbsence: boolean;
+  dailyWageDivisor?: number;
+  maxPayableDailyOtHours?: number | null;
+  manualTargetBonus?: number;
+  advanceDeduction?: number;
+  otherDeduction?: number;
+  includeFestivalBonus?: boolean;
+}
+
+export interface MonthlyPayrollCoreResult {
+  monthYear: string;
+  basicSalary: number;
+  houseRent: number;
+  medical: number;
+  conveyance: number;
+  food: number;
+  grossBaseSalary: number;
+  gradeNonBasicAllowances: number;
+  hourlyOtRate: number;
+  recordedOtHours: number;
+  payableOtHours: number;
+  totalOtHours: number;
+  otPayOnly: number;
+  snackBillCount: number;
+  nightBillCount: number;
+  snackAllowance: number;
+  nightAllowance: number;
+  otBillsPay: number;
+  presentDays: number;
+  normalPresentDays: number;
+  generalDutyDays: number;
+  fridayOvertimeDutyDays: number;
+  fridayOvertimeHours: number;
+  generalDutyOtHours: number;
+  absentDays: number;
+  fridayDutyDays: number;
+  holidayDutyDays: number;
+  unadjustedHolidayDutyDays: number;
+  holidayDutyBonus: number;
+  attendanceBonusEligible: boolean;
+  attendanceBonusEarned: number;
+  targetBonus: number;
+  festivalBonus: number;
+  absenceDeduction: number;
+  paidLeaveDays: number;
+  unpaidLeaveDays: number;
+  unpaidLeaveDeduction: number;
+  festivalHolidayDutyDays: number;
+  advanceDeduction: number;
+  otherDeduction: number;
+  totalDeductions: number;
+  grossEarnings: number;
+  netPay: number;
+}
+
+/**
+ * Single authoritative monthly payroll core shared by both `calculateMonthlyPayroll`
+ * (dashboard / quick payroll) and `calculateMonthSalary` (payslip engine).
+ * All intentional differences are explicit typed inputs rather than hidden diverging formulas.
+ */
+export function computeMonthlyPayrollCore(
+  params: MonthlyPayrollCoreParams
+): MonthlyPayrollCoreResult {
+  const {
+    monthYear,
+    userId,
+    profile,
+    grade,
+    attendance,
+    overtime,
+    leaves = [],
+    holidayEvents = [],
+    salaryBaseMode,
+    attendanceBonusMode,
+    attendanceBonusMinPresentDays = 26,
+    attendanceBonusFallback = 0,
+    deductAbsence,
+    dailyWageDivisor = 30,
+    maxPayableDailyOtHours = 16,
+    manualTargetBonus,
+    advanceDeduction = 0,
+    otherDeduction = 0,
+    includeFestivalBonus = false,
+  } = params;
+
+  const ownerUserId = userId ?? profile.id ?? undefined;
+  const safeDivisor =
+    typeof dailyWageDivisor === 'number' && Number.isFinite(dailyWageDivisor) && dailyWageDivisor > 0
+      ? dailyWageDivisor
+      : 30;
+
+  const rawMonthAttendance = attendance.filter(
+    (a) => belongsToOwner(a.user_id, ownerUserId) && a.date.startsWith(monthYear)
+  );
+  const monthAttendance = dedupeAttendanceByDate(rawMonthAttendance, { ownerUserId });
+
+  const rawMonthOvertime = overtime.filter(
+    (o) => belongsToOwner(o.user_id, ownerUserId) && o.date.startsWith(monthYear)
+  );
+  const monthOvertime = dedupeOvertimeRecords(rawMonthOvertime, { ownerUserId });
+
+  const attByDate = new Map<string, AttendanceRecord>();
+  for (const row of monthAttendance) {
+    if (row.date) attByDate.set(row.date, row);
+  }
+
+  const generalDutyDays = monthAttendance.filter((a) => isGeneralDutyRecord(a)).length;
+  const normalPresentDays = monthAttendance.filter(
+    (a) => a.status === 'present' && !isGeneralDutyRecord(a)
+  ).length;
+  const presentDays = monthAttendance.filter(
+    (a) => a.status === 'present' || a.status === 'friday_duty' || a.status === 'holiday_duty'
+  ).length;
+  const absentDays = monthAttendance.filter((a) => a.status === 'absent').length;
+  const fridayDutyDays = monthAttendance.filter(
+    (a) => a.status === 'friday_duty' && !isGeneralDutyRecord(a)
+  ).length;
+  const holidayDutyDays = monthAttendance.filter((a) => a.status === 'holiday_duty').length;
+  const unadjustedHolidayDutyDays = monthAttendance.filter((a) =>
+    isExtraWageHolidayDutyRecord(a)
+  ).length;
+
+  const gradeGross = grade ? calculateGrossFromGrade(grade) : 0;
+  const grossBaseSalary =
+    salaryBaseMode === 'profile_then_grade'
+      ? typeof profile.base_salary === 'number' && profile.base_salary > 0
+        ? roundCurrency(profile.base_salary)
+        : gradeGross
+      : gradeGross;
+
+  const houseRent = grade ? sanitizeNonNegativeNumber(grade.house_rent, 0) : 0;
+  const medical = grade ? sanitizeNonNegativeNumber(grade.medical, 0) : 0;
+  const conveyance = grade ? sanitizeNonNegativeNumber(grade.conveyance, 0) : 0;
+  const food = grade ? sanitizeNonNegativeNumber(grade.food, 0) : 0;
+  const gradeNonBasicAllowances = roundCurrency(houseRent + medical + conveyance + food);
+  const safeBasicWage = grade
+    ? roundCurrency(sanitizeNonNegativeNumber(grade.basic_wage, 0))
+    : roundCurrency(grossBaseSalary * 0.54);
+
+  const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
+  const hourlyOtRate = calculateHourlyOtRate(
+    safeBasicWage,
+    profile.custom_ot_rate,
+    dearnessAllowance
+  );
+
+  let recordedOtHours = 0;
+  let payableOtHours = 0;
+  let otPayOnly = 0;
+  let snackBillCount = 0;
+  let nightBillCount = 0;
+  let fridayOvertimeDutyDays = 0;
+  let fridayOvertimeHours = 0;
+  let generalDutyOtHours = 0;
+
+  for (const entry of monthOvertime) {
+    const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
+    const cappedHours =
+      typeof maxPayableDailyOtHours === 'number' && Number.isFinite(maxPayableDailyOtHours)
+        ? Math.min(Math.max(0, maxPayableDailyOtHours), rawHours)
+        : rawHours;
+
+    recordedOtHours += rawHours;
+    payableOtHours += cappedHours;
+
+    if (entry.snack_bill) snackBillCount += 1;
+    if (entry.night_bill) nightBillCount += 1;
+
+    const attForDate = attByDate.get(entry.date);
+    if (isOvertimeOnlyDutyRecord(entry, attForDate)) {
+      fridayOvertimeDutyDays += 1;
+      fridayOvertimeHours += rawHours;
+    } else if (isGeneralDutyRecord(attForDate)) {
+      generalDutyOtHours += rawHours;
+    }
+
+    const resolved = resolveOvertimeEntryPurePay({
+      hours: cappedHours,
+      hourlyOtRate,
+      snackBill: entry.snack_bill,
+      nightBill: entry.night_bill,
+      storedCalculatedAmount: entry.calculated_amount,
+      snackRate,
+      nightRate,
+    });
+    otPayOnly += resolved.pureOtPay;
+  }
+
+  recordedOtHours = roundCurrency(recordedOtHours);
+  payableOtHours = roundCurrency(payableOtHours);
+  fridayOvertimeHours = roundCurrency(fridayOvertimeHours);
+  generalDutyOtHours = roundCurrency(generalDutyOtHours);
+  otPayOnly = roundCurrency(otPayOnly);
+
+  const snackAllowance = roundCurrency(snackBillCount * snackRate);
+  const nightAllowance = roundCurrency(nightBillCount * nightRate);
+  const otBillsPay = roundCurrency(snackAllowance + nightAllowance);
+
+  const attendanceBonusEligible =
+    attendanceBonusMode === 'zero_absence_and_min_present'
+      ? absentDays === 0 && presentDays >= attendanceBonusMinPresentDays
+      : absentDays === 0;
+  const configuredBonus =
+    typeof profile.attendance_bonus === 'number' && Number.isFinite(profile.attendance_bonus)
+      ? Math.max(0, profile.attendance_bonus)
+      : attendanceBonusFallback;
+  const attendanceBonusEarned = attendanceBonusEligible ? roundCurrency(configuredBonus) : 0;
+
+  const absenceDeduction = deductAbsence
+    ? roundCurrency((safeBasicWage / safeDivisor) * absentDays)
+    : 0;
+
+  const absentDateSet = new Set(
+    monthAttendance.filter((a) => a.status === 'absent').map((a) => a.date)
+  );
+  const { paidLeaveDays, unpaidLeaveDays } = aggregateMonthlyLeaveMetrics({
+    leaves,
+    userId: ownerUserId,
+    monthYear,
+    absentDateSet,
+  });
+  const unpaidLeaveDeduction = roundCurrency((safeBasicWage / safeDivisor) * unpaidLeaveDays);
+  const festivalHolidayDutyDays = countFestivalHolidayDutiesInMonth(
+    monthAttendance,
+    holidayEvents,
+    monthYear,
+    monthOvertime
+  );
+
+  // Legacy unadjusted holiday/Friday duty adds 1 day of statutory wage (Basic + DA) per duty day
+  const holidayDutyBonus = roundCurrency(
+    ((safeBasicWage + dearnessAllowance) / safeDivisor) * unadjustedHolidayDutyDays
+  );
+
+  const targetBonus = roundCurrency(
+    sanitizeNonNegativeNumber(
+      manualTargetBonus !== undefined ? manualTargetBonus : profile.target_bonus,
+      0
+    )
+  );
+  const festivalBonus = includeFestivalBonus
+    ? roundCurrency(sanitizeNonNegativeNumber(profile.festival_bonus, 0))
+    : 0;
+
+  const cleanAdvance = roundCurrency(sanitizeNonNegativeNumber(advanceDeduction, 0));
+  const cleanOther = roundCurrency(sanitizeNonNegativeNumber(otherDeduction, 0));
+  const totalDeductions = roundCurrency(
+    absenceDeduction + unpaidLeaveDeduction + cleanAdvance + cleanOther
+  );
+
+  const grossEarnings = roundCurrency(
+    grossBaseSalary +
+      otPayOnly +
+      otBillsPay +
+      holidayDutyBonus +
+      attendanceBonusEarned +
+      targetBonus +
+      festivalBonus
+  );
+  const netPay = roundCurrency(Math.max(0, grossEarnings - totalDeductions));
+
+  return {
+    monthYear,
+    basicSalary: safeBasicWage,
+    houseRent,
+    medical,
+    conveyance,
+    food,
+    grossBaseSalary,
+    gradeNonBasicAllowances,
+    hourlyOtRate,
+    recordedOtHours,
+    payableOtHours,
+    totalOtHours: recordedOtHours,
+    otPayOnly,
+    snackBillCount,
+    nightBillCount,
+    snackAllowance,
+    nightAllowance,
+    otBillsPay,
+    presentDays,
+    normalPresentDays,
+    generalDutyDays,
+    fridayOvertimeDutyDays,
+    fridayOvertimeHours,
+    generalDutyOtHours,
+    absentDays,
+    fridayDutyDays,
+    holidayDutyDays,
+    unadjustedHolidayDutyDays,
+    holidayDutyBonus,
+    attendanceBonusEligible,
+    attendanceBonusEarned,
+    targetBonus,
+    festivalBonus,
+    absenceDeduction,
+    paidLeaveDays,
+    unpaidLeaveDays,
+    unpaidLeaveDeduction,
+    festivalHolidayDutyDays,
+    advanceDeduction: cleanAdvance,
+    otherDeduction: cleanOther,
+    totalDeductions,
+    grossEarnings,
+    netPay,
+  };
+}
+
 export interface MonthlyPayrollSummary {
   monthYear: string;
   basicSalary: number;
@@ -427,6 +766,8 @@ export interface MonthlyPayrollSummary {
   grossBaseSalary: number;
   hourlyOtRate: number;
   totalOtHours: number;
+  recordedOtHours?: number;
+  payableOtHours?: number;
   otAmount: number;
   snackBillCount: number;
   nightBillCount: number;
@@ -465,192 +806,75 @@ export function calculateMonthlyPayroll(params: {
   leaves?: LeaveRequest[];
   holidayEvents?: HolidayEvent[];
   weeklyOffDay?: number;
+  salaryBaseMode?: SalaryBaseMode;
+  attendanceBonusMode?: AttendanceBonusMode;
+  attendanceBonusMinPresentDays?: number;
+  deductAbsence?: boolean;
+  dailyWageDivisor?: number;
+  maxPayableDailyOtHours?: number | null;
 }): MonthlyPayrollSummary {
-  const {
-    monthYear,
-    profile,
-    grade,
-    attendance,
-    overtime,
-    includeFestivalBonus = false,
-    leaves = [],
-    holidayEvents = [],
-  } = params;
-
-  const profileId = profile.id;
-  const rawMonthAttendance = attendance.filter(
-    (a) => (!profileId || !a.user_id || a.user_id === profileId) && a.date.startsWith(monthYear)
-  );
-  const monthAttendance = dedupeAttendanceByDate(rawMonthAttendance);
-  const monthOvertime = overtime.filter(
-    (o) => (!profileId || !o.user_id || o.user_id === profileId) && o.date.startsWith(monthYear)
-  );
-
-  const attByDate = new Map<string, AttendanceRecord>();
-  for (const row of monthAttendance) {
-    if (row.date) attByDate.set(row.date, row);
-  }
-
-  const generalDutyDays = monthAttendance.filter((a) => isGeneralDutyRecord(a)).length;
-  const normalPresentDays = monthAttendance.filter(
-    (a) => a.status === 'present' && !isGeneralDutyRecord(a)
-  ).length;
-  const presentDays = normalPresentDays + generalDutyDays;
-  const absentDays = monthAttendance.filter((a) => a.status === 'absent').length;
-  const fridayDutyDays = monthAttendance.filter(
-    (a) => a.status === 'friday_duty' && !isGeneralDutyRecord(a)
-  ).length;
-  const holidayDutyDays = monthAttendance.filter((a) => a.status === 'holiday_duty').length;
-
-  // Legacy unlinked Friday Duty or Govt Holiday Duty (without adjustment) retains Basic/30 bonus
-  const unadjustedHolidayDutyDays = monthAttendance.filter((a) =>
-    isExtraWageHolidayDutyRecord(a)
-  ).length;
-
-  const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
-  const hourlyOtRate = calculateHourlyOtRate(
-    grade.basic_wage,
-    profile.custom_ot_rate,
-    dearnessAllowance
-  );
-
-  let totalOtHours = 0;
-  let otPayOnly = 0;
-  let otBillsPay = 0;
-  let snackBillCount = 0;
-  let nightBillCount = 0;
-  let fridayOvertimeDutyDays = 0;
-  let fridayOvertimeHours = 0;
-  let generalDutyOtHours = 0;
-
-  for (const entry of monthOvertime) {
-    const hrs = sanitizeNonNegativeNumber(entry.hours, 0);
-    totalOtHours += hrs;
-    if (entry.snack_bill) snackBillCount += 1;
-    if (entry.night_bill) nightBillCount += 1;
-
-    const attForDate = attByDate.get(entry.date);
-    if (isOvertimeOnlyDutyRecord(entry, attForDate)) {
-      fridayOvertimeDutyDays += 1;
-      fridayOvertimeHours += hrs;
-    } else if (isGeneralDutyRecord(attForDate)) {
-      generalDutyOtHours += hrs;
-    }
-
-    const resolved = resolveOvertimeEntryPurePay({
-      hours: Math.min(16, hrs),
-      hourlyOtRate,
-      snackBill: entry.snack_bill,
-      nightBill: entry.night_bill,
-      storedCalculatedAmount: entry.calculated_amount,
-      snackRate,
-      nightRate,
-    });
-    otPayOnly += resolved.pureOtPay;
-    otBillsPay += resolved.rowAllowances;
-  }
-
-  totalOtHours = roundCurrency(totalOtHours);
-  fridayOvertimeHours = roundCurrency(fridayOvertimeHours);
-  generalDutyOtHours = roundCurrency(generalDutyOtHours);
-  otPayOnly = roundCurrency(otPayOnly);
-  otBillsPay = roundCurrency(otBillsPay);
-
-  // Under BD RMG norms, attendance bonus requires zero unapproved absences in the month
-  const attendanceBonusEarned =
-    absentDays === 0 ? sanitizeNonNegativeNumber(profile.attendance_bonus, 0) : 0;
-
-  // Daily deduction for unapproved absence is basic_wage / 30 (per Bangladesh Labour Act wage rules)
-  const safeBasicWage = sanitizeNonNegativeNumber(grade.basic_wage, 0);
-  const absenceDeduction = roundCurrency((safeBasicWage / 30) * absentDays);
-
-  // Leave reconciliation (optional, zero impact when `leaves` is empty/omitted)
-  // Unpaid Leave (LWP) is deducted ONCE at basic_wage / 30 and excludes dates already marked `absent`.
-  const absentDateSet = new Set(
-    monthAttendance.filter((a) => a.status === 'absent').map((a) => a.date)
-  );
-  const { paidLeaveDays, unpaidLeaveDays } = aggregateMonthlyLeaveMetrics({
-    leaves,
-    userId: profileId,
-    monthYear,
-    absentDateSet,
+  const core = computeMonthlyPayrollCore({
+    monthYear: params.monthYear,
+    userId: params.profile.id,
+    profile: params.profile,
+    grade: params.grade,
+    attendance: params.attendance,
+    overtime: params.overtime,
+    leaves: params.leaves,
+    holidayEvents: params.holidayEvents,
+    weeklyOffDay: params.weeklyOffDay,
+    salaryBaseMode: params.salaryBaseMode ?? 'grade_gross',
+    attendanceBonusMode: params.attendanceBonusMode ?? 'zero_absence_only',
+    attendanceBonusMinPresentDays: params.attendanceBonusMinPresentDays ?? 26,
+    attendanceBonusFallback: 0,
+    deductAbsence: params.deductAbsence ?? true,
+    dailyWageDivisor: params.dailyWageDivisor ?? 30,
+    maxPayableDailyOtHours:
+      params.maxPayableDailyOtHours === undefined ? 16 : params.maxPayableDailyOtHours,
+    includeFestivalBonus: params.includeFestivalBonus ?? false,
   });
-  const unpaidLeaveDeduction = roundCurrency((safeBasicWage / 30) * unpaidLeaveDays);
-  const festivalHolidayDutyDays = countFestivalHolidayDutiesInMonth(
-    monthAttendance,
-    holidayEvents,
-    monthYear,
-    monthOvertime
-  );
 
-  // Legacy unadjusted holiday/Friday duty adds 1 day of statutory wage (Basic + DA) per duty day (on top of monthly gross)
-  const holidayDutyBonus = roundCurrency(
-    ((safeBasicWage + dearnessAllowance) / 30) * unadjustedHolidayDutyDays
-  );
-
-  const grossBaseSalary = calculateGrossFromGrade(grade);
-  const gradeNonBasicAllowances = roundCurrency(
-    sanitizeNonNegativeNumber(grade.house_rent, 0) +
-      sanitizeNonNegativeNumber(grade.medical, 0) +
-      sanitizeNonNegativeNumber(grade.conveyance, 0) +
-      sanitizeNonNegativeNumber(grade.food, 0)
-  );
-  const targetBonus = sanitizeNonNegativeNumber(profile.target_bonus, 0);
-  const festivalBonus = includeFestivalBonus
-    ? sanitizeNonNegativeNumber(profile.festival_bonus, 0)
-    : 0;
-
-  const netSalary = roundCurrency(
-    Math.max(
-      0,
-      grossBaseSalary +
-        otPayOnly +
-        otBillsPay +
-        holidayDutyBonus +
-        attendanceBonusEarned +
-        targetBonus +
-        festivalBonus -
-        absenceDeduction -
-        unpaidLeaveDeduction
-    )
-  );
+  // Preserve historical dashboard display count (normalPresentDays + generalDutyDays)
+  const normalPlusGeneralPresent = core.normalPresentDays + core.generalDutyDays;
 
   return {
-    monthYear,
-    basicSalary: grade.basic_wage,
-    houseRent: grade.house_rent,
-    medical: grade.medical,
-    conveyance: grade.conveyance,
-    food: grade.food,
-    grossBaseSalary,
-    hourlyOtRate,
-    totalOtHours,
-    otAmount: otPayOnly,
-    snackBillCount,
-    nightBillCount,
-    otAllowancePay: roundCurrency(gradeNonBasicAllowances + otBillsPay),
-    otBillsPay,
-    gradeNonBasicAllowances,
-    presentDays,
-    normalPresentDays,
-    generalDutyDays,
-    fridayOvertimeDutyDays,
-    fridayOvertimeHours,
-    generalDutyOtHours,
-    absentDays,
-    fridayDutyDays,
-    holidayDutyDays,
-    unadjustedHolidayDutyDays,
-    holidayDutyBonus,
-    attendanceBonusEarned,
-    targetBonus,
-    festivalBonus,
-    absenceDeduction,
-    paidLeaveDays,
-    unpaidLeaveDays,
-    unpaidLeaveDeduction,
-    festivalHolidayDutyDays,
-    netSalary,
+    monthYear: core.monthYear,
+    basicSalary: core.basicSalary,
+    houseRent: core.houseRent,
+    medical: core.medical,
+    conveyance: core.conveyance,
+    food: core.food,
+    grossBaseSalary: core.grossBaseSalary,
+    hourlyOtRate: core.hourlyOtRate,
+    totalOtHours: core.recordedOtHours,
+    recordedOtHours: core.recordedOtHours,
+    payableOtHours: core.payableOtHours,
+    otAmount: core.otPayOnly,
+    snackBillCount: core.snackBillCount,
+    nightBillCount: core.nightBillCount,
+    otAllowancePay: roundCurrency(core.gradeNonBasicAllowances + core.otBillsPay),
+    otBillsPay: core.otBillsPay,
+    gradeNonBasicAllowances: core.gradeNonBasicAllowances,
+    presentDays: normalPlusGeneralPresent,
+    normalPresentDays: core.normalPresentDays,
+    generalDutyDays: core.generalDutyDays,
+    fridayOvertimeDutyDays: core.fridayOvertimeDutyDays,
+    fridayOvertimeHours: core.fridayOvertimeHours,
+    generalDutyOtHours: core.generalDutyOtHours,
+    absentDays: core.absentDays,
+    fridayDutyDays: core.fridayDutyDays,
+    holidayDutyDays: core.holidayDutyDays,
+    unadjustedHolidayDutyDays: core.unadjustedHolidayDutyDays,
+    holidayDutyBonus: core.holidayDutyBonus,
+    attendanceBonusEarned: core.attendanceBonusEarned,
+    targetBonus: core.targetBonus,
+    festivalBonus: core.festivalBonus,
+    absenceDeduction: core.absenceDeduction,
+    paidLeaveDays: core.paidLeaveDays,
+    unpaidLeaveDays: core.unpaidLeaveDays,
+    unpaidLeaveDeduction: core.unpaidLeaveDeduction,
+    festivalHolidayDutyDays: core.festivalHolidayDutyDays,
+    netSalary: core.netPay,
   };
 }
 

@@ -47,6 +47,7 @@ import {
   createDefaultLeavePolicySettings,
   getLeaveRecordDayCount,
   getLeaveRecordYear,
+  normalizeLoadedLeavePolicy,
 } from '../utils/leaveHolidayEngine';
 import {
   DEFAULT_NIGHT_BILL_BDT,
@@ -321,9 +322,7 @@ function loadInitialState(): InitialLoadResult {
       holidayEvents: Array.isArray(parsed.holidayEvents) ? parsed.holidayEvents : [],
       leaveRules: Array.isArray(parsed.leaveRules) ? parsed.leaveRules : [],
       leaveAdjustments: Array.isArray(parsed.leaveAdjustments) ? parsed.leaveAdjustments : [],
-      leavePolicy: parsed.leavePolicy
-        ? { ...createDefaultLeavePolicySettings(), ...parsed.leavePolicy }
-        : createDefaultLeavePolicySettings(),
+      leavePolicy: normalizeLoadedLeavePolicy(parsed.leavePolicy),
       holidayCompensationTarget:
         typeof parsed.holidayCompensationTarget === 'number' &&
         Number.isFinite(parsed.holidayCompensationTarget)
@@ -925,7 +924,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   : [],
             leavePolicy:
               !policyRes.error && policyRes.data
-                ? { ...createDefaultLeavePolicySettings(), ...(policyRes.data as Partial<LeavePolicySettings>) }
+                ? normalizeLoadedLeavePolicy(policyRes.data as Partial<LeavePolicySettings>)
                 : isSameUser
                   ? prev.leavePolicy
                   : createDefaultLeavePolicySettings(),

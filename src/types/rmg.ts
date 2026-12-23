@@ -25,6 +25,7 @@ export type EstablishmentType =
   | 'tea_plantation'
   | 'newspaper'
   | 'custom';
+export type WorkerAgeCategory = 'adult' | 'adolescent';
 export type LeaveRuleSourceType = 'statutory' | 'company_policy';
 export type LeaveAccrualMethod =
   | 'fixed_annual'
@@ -156,6 +157,8 @@ export interface AttendanceRecord {
   alternative_holiday_date?: string | null;
   holiday_reason?: string;
   alternative_holiday_status?: AlternativeHolidayStatus | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface OvertimeRecord {
@@ -290,9 +293,15 @@ export interface HolidayEvent {
 
 export interface LeavePolicySettings {
   establishment_type: EstablishmentType;
+  /** Statutory age classification under BLA Sec. 117(1)/(2). Defaults to 'adult'; never inferred. */
+  worker_age_category?: WorkerAgeCategory;
   weekly_off_day: number; // 0=Sun ... 5=Fri ... 6=Sat
   earned_leave_divisor: number;
   earned_leave_max_cap: number;
+  /** True when user explicitly configured a custom EL divisor (prevents overwriting by statutory defaults). */
+  earned_leave_divisor_is_custom?: boolean;
+  /** True when user explicitly configured a custom EL accumulation cap (prevents overwriting by statutory defaults). */
+  earned_leave_max_cap_is_custom?: boolean;
   maternity_entitlement_days: number;
   festival_holiday_entitlement_days: number;
   reserve_pending_balance: boolean;

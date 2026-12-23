@@ -489,9 +489,14 @@
     "invalidDates": "End date must be on or after start date.",
     "reasonRequired": "Please enter a short reason for your leave.",
     "quotaInfoTitle": "Bangladesh Labour Act Leave & Holiday Rules",
-    "quotaInfoBody": "Reference defaults (all configurable): Casual 10d (Sec. 115, no CF), Sick 14d (Sec. 116, medical doc generally required), Earned Leave (Sec. 117(2)(a) — 1:14 factory default from 10 April 2026 under Act No. 43 of 2026; 1:18 pre-2026 / commercial / shop / road transport), Maternity 120d (Sec. 46 amended; legacy 112d editable), and Festival Holidays 13d (Sec. 118 amended; legacy 11d editable).",
+    "quotaInfoBody": "Reference defaults (all configurable): Casual 10d (Sec. 115, no CF), Sick 14d (Sec. 116, medical doc generally required), Earned Leave (Sec. 117(1) adult default: 1:18 factory/commercial/shop/road transport, 1:22 tea, 1:11 newspaper; Sec. 117(2) adolescent selectable: 1:14/1:15 factory, 1:14 commercial/shop, 1:18 tea), Maternity 120d (Sec. 46 amended; legacy 112d editable), and Festival Holidays 13d (Sec. 118 amended; legacy 11d editable).",
     "annualRuleInfoTitle": "Leave Carry-Forward, Cap & Advance Pay",
-    "annualRuleInfoBody": "Under Sec. 117, Earned Leave accumulates up to 40 days (factory) or 60 days (commercial/refused leave Sec. 117(7)) and is encashable upon separation. Four or more consecutive approved Earned Leave days entitle advance leave wages (Sec. 119).",
+    "annualRuleInfoBody": "Ordinary Earned Leave caps (Sec. 117(5) adult): 40d (factory/road transport) or 60d (tea/shop/commercial/industrial); adolescent (Sec. 117(6)): 60d (factory/tea) or 80d (commercial/shop). Formally refused leave (Sec. 117(7)) is preserved beyond the ordinary cap. Four or more consecutive approved Earned Leave days entitle advance leave wages (Sec. 119).",
+    "workerAgeCategory": "Worker Age Category",
+    "age_adult": "Adult Worker (Default)",
+    "age_adolescent": "Adolescent Worker (Sec. 117(2))",
+    "legacyElDefaultNotice": "This saved factory policy uses 1:14 for an adult worker. Under BLA Sec. 117(1), the adult default is 1:18 (1:14 applies to adolescent workers under Sec. 117(2)). Your saved value was kept unchanged—please review and save if needed.",
+    "capConfigurableNote": "No fixed statutory cap—editable policy value.",
     "selectYear": "Select Year",
     "tabLeaves": "Leaves",
     "tabHolidays": "Holidays",
@@ -1091,7 +1096,7 @@
     },
     "duesHeading": "Earned Leave, Unpaid Dues & Deductions",
     "earnedLeaveInfoTitle": "Unused Earned Leave Encashment (Sec. 117 & 119)",
-    "earnedLeaveInfoBody": "Under the 2025/2026 Amended Act Sec. 117, factory workers earn 1 paid day per 14 worked days (1 per 18 in commercial establishments), capped at 40 days for factories (60 days commercial/refused leave under Sec. 117(7)) and encashable at full wages excluding OT & bonus (Sec. 119).",
+    "earnedLeaveInfoBody": "Under BLA Sec. 117(1), adult factory/commercial/shop/road transport workers earn 1 paid day per 18 worked days (1:14 selectable for adolescent workers under Sec. 117(2)). Ordinary cap (Sec. 117(5)): 40 days (factory/road transport) or 60 days (tea/shop/commercial). Refused leave (Sec. 117(7)) is preserved beyond the ordinary cap. Encashment follows Sec. 119 (full-time average wages excluding OT & bonus).",
     "fillMonthLogBtn": "Sync Unpaid Dues",
     "filledFromMonthToast": "Filled pending days, OT, and allowances from unpaid app logs.",
     "filledFromUnpaidToast": "Synced {{months}} unpaid month(s) ({{days}} payable days) from your app logs & payslips.",
@@ -1111,12 +1116,12 @@
     "estimatedWorkedDaysToast": "Estimated {{days}} worked days from your service tenure.",
     "loggedWorkedDaysToast": "Loaded {{days}} worked days from your tenure attendance & payslip logs.",
     "leaveDivisor": {
-      "14": "2026 Factory: 1 per 14 days",
-      "18": "Standard / Pre-2026: 1 per 18"
+      "18": "Adult Default: 1 per 18 days",
+      "14": "Adolescent (Sec. 117(2)): 1 per 14"
     },
     "leaveCap": {
-      "40": "Factory Statutory Cap: 40d",
-      "60": "Commercial / Refused Cap: 60d"
+      "40": "Factory Ordinary Cap: 40d",
+      "60": "Tea / Shop / Commercial: 60d"
     },
     "totalWorkedDaysLabel": "Total Worked Days",
     "takenEarnedLeaveLabel": "Earned Leave Taken (Days)",

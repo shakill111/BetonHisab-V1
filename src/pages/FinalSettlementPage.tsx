@@ -289,7 +289,7 @@ export const FinalSettlementPage: React.FC = () => {
     ]
   );
 
-  // Earned Leave Auto-Calculator State (Default factory divisor: 14 days under Act No. 43 of 2026; 18 days selectable, 40 days factory ceiling)
+  // Earned Leave Auto-Calculator State (Default adult factory divisor: 18 days under BLA Sec. 117(1); 14 days selectable for adolescent workers, 40 days factory ceiling)
   const [leaveDivisor, setLeaveDivisor] = useState<EarnedLeaveDivisor>(
     () => initialPrefs.leaveDivisor ?? getDefaultEarnedLeaveDivisor()
   );
@@ -1738,13 +1738,13 @@ export const FinalSettlementPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Accrual Rate (14 vs 18 days) */}
+              {/* Accrual Rate (18 adult default vs 14 adolescent) */}
               <div className="space-y-1.5">
                 <span className="block text-[10.5px] font-bold text-[var(--text-muted)]">
                   {t('settlement.leaveDivisorLabel')}
                 </span>
                 <div className="grid grid-cols-2 gap-2">
-                  {([14, 18] as EarnedLeaveDivisor[]).map((div) => {
+                  {([18, 14] as EarnedLeaveDivisor[]).map((div) => {
                     const selected = leaveDivisor === div;
                     return (
                       <button

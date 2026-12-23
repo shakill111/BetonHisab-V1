@@ -6,9 +6,11 @@ import type {
   OvertimeRecord,
   PaySlip,
   WageGrade,
+  WorkerAgeCategory,
   WorkerProfile,
 } from '../types/rmg';
 import {
+  belongsToOwner,
   calculateGrossFromGrade,
   calculateHourlyOtRate,
   resolveAllowanceRates,
@@ -30,6 +32,7 @@ import {
 } from './dateHelpers';
 import {
   dedupeAttendanceByDate,
+  dedupeOvertimeRecords,
   isExtraWageHolidayDutyRecord,
   isOvertimeOnlyDutyRecord,
 } from './fridayDutyEngine';
@@ -65,8 +68,10 @@ export const FACTORY_EARNED_LEAVE_CAP_DAYS = 40; // BLA Sec. 117(5)(a) factory a
 export const EXTENDED_EARNED_LEAVE_CAP_DAYS = 60; // BLA Sec. 117(5)(b) / commercial / refused-leave cap
 export const MAX_EARNED_LEAVE_ACCUMULATION_DAYS = EXTENDED_EARNED_LEAVE_CAP_DAYS; // backward-compatible alias
 
-export function getDefaultEarnedLeaveDivisor(): EarnedLeaveDivisor {
-  return 14; // Bangladesh Labour (Amendment) Act, 2026 (Act No. 43 of 2026) Sec. 117(2)(a) factory default (1:18 selectable for pre-2026/commercial)
+export function getDefaultEarnedLeaveDivisor(
+  ageCategory: WorkerAgeCategory = 'adult'
+): EarnedLeaveDivisor {
+  return ageCategory === 'adolescent' ? 14 : 18; // BLA Sec. 117(1): adult factory 1:18; Sec. 117(2): adolescent 1:14 (editable)
 }
 
 export function getDefaultEarnedLeaveCap(): EarnedLeaveMaxCap {
@@ -93,9 +98,10 @@ export interface EarnedLeaveCalcResult {
 
 /**
  * Calculates Earned (Annual) Leave days from present workdays under Bangladesh Labour Act Sec. 117:
- * - Factory adult worker rule effective 10 April 2026 (Act No. 43 of 2026, Sec. 117(2)(a)): 1 day per 14 days worked
- * - Pre-2026 / commercial / shop / road transport rule: 1 day per 18 days worked (selectable)
- * - Statutory accumulation cap under Sec. 117(5): 40 days (Factory) or 60 days (Commercial / Refused Leave Sec. 117(7))
+ * - Adult factory / commercial / shop / road transport rule (Sec. 117(1)): 1 day per 18 days worked (DEFAULT)
+ * - Adolescent worker rule (Sec. 117(2)): 1 day per 14 days worked (explicitly selectable)
+ * - Ordinary accumulation cap under Sec. 117(5): 40 days (Factory/Road Transport) or 60 days (Commercial/Shop/Tea)
+ * - Formally refused leave under Sec. 117(7) is preserved beyond the ordinary cap via manual override up to 120d.
  */
 export function calculateEarnedLeaveFromAttendance(
   params: EarnedLeaveCalcParams
@@ -108,7 +114,7 @@ export function calculateEarnedLeaveFromAttendance(
     0,
     Number.isFinite(params.takenAnnualLeaveDays ?? 0) ? (params.takenAnnualLeaveDays ?? 0) : 0
   );
-  const divisor: EarnedLeaveDivisor = params.divisor === 18 ? 18 : 14;
+  const divisor: EarnedLeaveDivisor = params.divisor === 14 ? 14 : 18;
   const maxCapDays = Math.max(1, params.maxCapDays ?? MAX_EARNED_LEAVE_ACCUMULATION_DAYS);
 
   const grossEarnedDays = Math.floor(safePresent / divisor);
@@ -539,7 +545,7 @@ function enumerateActiveLeaveWeightsInRange(
 ): Map<string, number> {
   const weights = new Map<string, number>();
   for (const lv of leaves) {
-    if (lv.user_id && userId && lv.user_id !== userId) continue;
+    if (!belongsToOwner(lv.user_id, userId || undefined)) continue;
     if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
     if (options?.filterType && lv.leave_type !== options.filterType) continue;
     if (options?.excludeUnpaid && lv.leave_type === 'unpaid') continue;
@@ -621,9 +627,16 @@ export function reconcileAppDataForSettlement(params: {
     return compareIsoDates(isoDate, joinDate) >= 0 && compareIsoDates(isoDate, separationDate) <= 0;
   };
 
-  const userAtt = attendance.filter((a) => (!userId || !a.user_id || a.user_id === userId) && inRange(a.date));
-  const userOt = overtime.filter((o) => (!userId || !o.user_id || o.user_id === userId) && inRange(o.date));
-  const userSlips = paySlips.filter((s) => !userId || !s.user_id || s.user_id === userId);
+  const ownerUserId = userId || undefined;
+  const userAtt = dedupeAttendanceByDate(
+    attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId) && inRange(a.date)),
+    { ownerUserId }
+  );
+  const userOt = dedupeOvertimeRecords(
+    overtime.filter((o) => belongsToOwner(o.user_id, ownerUserId) && inRange(o.date)),
+    { ownerUserId }
+  );
+  const userSlips = paySlips.filter((s) => belongsToOwner(s.user_id, ownerUserId));
 
   const attByMonth = new Map<string, AttendanceRecord[]>();
   const attDatesByMonth = new Set<string>();

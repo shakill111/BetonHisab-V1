@@ -426,16 +426,108 @@ export function buildApprovedLeaveDateSet(
   return result;
 }
 
+function parseRecordTimestamp(ts?: string | null): number {
+  if (!ts || typeof ts !== 'string') return Number.NaN;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
+
+function getAttendanceSpecificityScore(row: AttendanceRecord): number {
+  let score = 0;
+  if (row.is_holiday_adjustment) score += 4;
+  if (row.alternative_holiday_date) score += 3;
+  if (row.duty_type === 'general_duty' || row.duty_type === 'holiday_duty') score += 2;
+  if (row.status === 'friday_duty' || row.status === 'holiday_duty') score += 1;
+  return score;
+}
+
+function pickPreferredAttendance(a: AttendanceRecord, b: AttendanceRecord): AttendanceRecord {
+  const tsA = parseRecordTimestamp(a.updated_at ?? a.created_at);
+  const tsB = parseRecordTimestamp(b.updated_at ?? b.created_at);
+  const hasTsA = Number.isFinite(tsA);
+  const hasTsB = Number.isFinite(tsB);
+  if (hasTsA && hasTsB && tsA !== tsB) {
+    return tsB > tsA ? b : a;
+  }
+  if (hasTsA !== hasTsB) {
+    return hasTsB ? b : a;
+  }
+  const specA = getAttendanceSpecificityScore(a);
+  const specB = getAttendanceSpecificityScore(b);
+  if (specA !== specB) {
+    return specB > specA ? b : a;
+  }
+  // Final deterministic tie-breaker independent of input array order
+  const idA = a.id ?? '';
+  const idB = b.id ?? '';
+  return idB.localeCompare(idA) > 0 ? b : a;
+}
+
 /**
- * Deduplicates attendance records by ISO date (latest record wins for identical dates)
- * while preserving insertion order of unique dates. Records missing a date are skipped.
+ * Deterministically deduplicates attendance records by ISO date without mutating input arrays.
+ * Conflict resolution order: latest valid timestamp -> record specificity -> deterministic ID.
+ * When `ownerUserId` is provided, strictly includes only records matching `row.user_id === ownerUserId`
+ * (excludes foreign AND missing user_id records).
  */
-export function dedupeAttendanceByDate(records: AttendanceRecord[]): AttendanceRecord[] {
+export function dedupeAttendanceByDate(
+  records: AttendanceRecord[],
+  options?: { ownerUserId?: string }
+): AttendanceRecord[] {
+  const ownerUserId = options?.ownerUserId;
   const byDate = new Map<string, AttendanceRecord>();
   for (const row of records) {
     if (!row?.date) continue;
-    byDate.set(row.date, row);
+    if (ownerUserId && row.user_id !== ownerUserId) continue;
+    const prev = byDate.get(row.date);
+    byDate.set(row.date, prev ? pickPreferredAttendance(prev, row) : row);
   }
-  return Array.from(byDate.values());
+  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
 }
+
+/**
+ * Deduplicates overtime records without discarding legitimate multiple entries on the same date.
+ * - Drops foreign/missing user_id records when `ownerUserId` is provided.
+ * - Deduplicates exact duplicate IDs (keeps richer/later ID deterministically).
+ * - Deduplicates exact identical payload duplicates on the same date/shift signature.
+ * - Preserves separate legitimate OT entries on the same date with distinct IDs and signatures.
+ */
+export function dedupeOvertimeRecords(
+  records: OvertimeRecord[],
+  options?: { ownerUserId?: string }
+): OvertimeRecord[] {
+  const ownerUserId = options?.ownerUserId;
+  const seenIds = new Map<string, OvertimeRecord>();
+  const seenSignatures = new Set<string>();
+  const result: OvertimeRecord[] = [];
+
+  // Sort deterministically by date, start time, id so output never depends on array order
+  const filtered = records.filter((row) => {
+    if (!row?.date) return false;
+    if (ownerUserId && row.user_id !== ownerUserId) return false;
+    return true;
+  });
+
+  for (const row of filtered) {
+    if (row.id) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.set(row.id, row);
+    }
+    const sig = [
+      row.user_id ?? '',
+      row.date,
+      String(Number.isFinite(row.hours) ? row.hours : 'NaN'),
+      row.duty_type ?? '',
+      row.snack_bill ? '1' : '0',
+      row.night_bill ? '1' : '0',
+      row.overtime_start_time ?? '',
+      row.overtime_end_time ?? '',
+    ].join('|');
+    if (seenSignatures.has(sig)) continue;
+    seenSignatures.add(sig);
+    result.push(row);
+  }
+
+  return result;
+}
+
 

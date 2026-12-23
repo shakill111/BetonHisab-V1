@@ -34,6 +34,7 @@ import type {
   LeaveRequest,
   LeaveStatus,
   LeaveType,
+  WorkerAgeCategory,
 } from '../types/rmg';
 import {
   countInclusiveDays,
@@ -54,6 +55,8 @@ import {
   getLeaveRecordDayCount,
   getLeaveRecordYear,
   getTodayYearSafe,
+  hasLegacyAdultFactoryElDivisorMismatch,
+  isStatutoryEarnedLeaveCapDefined,
   resolveEffectiveLeaveRules,
   validateHolidayEvent,
   validateLeaveApplication,
@@ -246,9 +249,18 @@ export const LeavesPage: React.FC = () => {
 
   // Policy draft state
   const [policyEst, setPolicyEst] = useState<EstablishmentType>(leavePolicy.establishment_type);
+  const [policyAgeCategory, setPolicyAgeCategory] = useState<WorkerAgeCategory>(
+    leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult'
+  );
   const [policyWeeklyOff, setPolicyWeeklyOff] = useState<number>(leavePolicy.weekly_off_day);
   const [policyDivisor, setPolicyDivisor] = useState<string>(String(leavePolicy.earned_leave_divisor));
   const [policyCap, setPolicyCap] = useState<string>(String(leavePolicy.earned_leave_max_cap));
+  const [policyDivisorIsCustom, setPolicyDivisorIsCustom] = useState<boolean | undefined>(
+    leavePolicy.earned_leave_divisor_is_custom
+  );
+  const [policyCapIsCustom, setPolicyCapIsCustom] = useState<boolean | undefined>(
+    leavePolicy.earned_leave_max_cap_is_custom
+  );
   const [policyMaternityDays, setPolicyMaternityDays] = useState<string>(
     String(leavePolicy.maternity_entitlement_days)
   );
@@ -337,7 +349,7 @@ export const LeavesPage: React.FC = () => {
       joinDate: profile.join_date,
       asOfDate: asOfDateForYear,
       eligibleWorkedDays,
-      divisor: annualRule?.accrual_rate || leavePolicy.earned_leave_divisor || 14,
+      divisor: annualRule?.accrual_rate || leavePolicy.earned_leave_divisor || 18,
       maxAccumulationCap: annualRule?.max_accumulation || leavePolicy.earned_leave_max_cap || 40,
       minServiceMonths: annualRule?.min_service_months ?? 12,
       openingBalance: annualAdjs
@@ -664,9 +676,12 @@ export const LeavesPage: React.FC = () => {
     try {
       await updateLeavePolicy({
         establishment_type: policyEst,
+        worker_age_category: policyAgeCategory,
         weekly_off_day: policyWeeklyOff,
-        earned_leave_divisor: Math.max(1, Number(policyDivisor) || 14),
+        earned_leave_divisor: Math.max(1, Number(policyDivisor) || 18),
         earned_leave_max_cap: Math.max(1, Number(policyCap) || 40),
+        earned_leave_divisor_is_custom: policyDivisorIsCustom,
+        earned_leave_max_cap_is_custom: policyCapIsCustom,
         maternity_entitlement_days: Math.max(1, Number(policyMaternityDays) || 120),
         festival_holiday_entitlement_days: Math.max(0, Number(policyFestivalDays) || 13),
         reserve_pending_balance: policyReservePending,
@@ -1402,6 +1417,13 @@ export const LeavesPage: React.FC = () => {
               {t('leaves.policySettingsTitle')}
             </h2>
 
+            {hasLegacyAdultFactoryElDivisorMismatch(leavePolicy) && (
+              <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[11px] font-semibold leading-snug text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{t('leaves.legacyElDefaultNotice')}</span>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
               <div className="min-w-0 flex flex-col justify-end">
                 <label className="block text-[11px] sm:text-xs font-bold leading-snug text-[var(--text-secondary)] mb-1">
@@ -1413,14 +1435,44 @@ export const LeavesPage: React.FC = () => {
                   onChange={(val) => {
                     const est = val as EstablishmentType;
                     setPolicyEst(est);
-                    setPolicyDivisor(String(getDefaultAccrualDivisorForEstablishment(est)));
-                    setPolicyCap(String(getDefaultEarnedLeaveCapForEstablishment(est)));
+                    setPolicyDivisor(String(getDefaultAccrualDivisorForEstablishment(est, policyAgeCategory)));
+                    setPolicyCap(String(getDefaultEarnedLeaveCapForEstablishment(est, policyAgeCategory)));
+                    setPolicyDivisorIsCustom(false);
+                    setPolicyCapIsCustom(false);
                   }}
                   options={ESTABLISHMENT_TYPES.map((est) => ({
                     value: est,
                     label: t(`leaves.est_${est}`),
                   }))}
                   menuMinWidth={220}
+                  className="w-full min-w-0 text-xs sm:text-sm"
+                />
+              </div>
+              <div className="min-w-0 flex flex-col justify-end">
+                <label className="block text-[11px] sm:text-xs font-bold leading-snug text-[var(--text-secondary)] mb-1">
+                  {t('leaves.workerAgeCategory')}
+                </label>
+                <ModernSelect
+                  ariaLabel={t('leaves.workerAgeCategory')}
+                  value={policyAgeCategory}
+                  onChange={(val) => {
+                    const nextAge: WorkerAgeCategory =
+                      val === 'adolescent' ? 'adolescent' : 'adult';
+                    setPolicyAgeCategory(nextAge);
+                    setPolicyDivisor(
+                      String(getDefaultAccrualDivisorForEstablishment(policyEst, nextAge))
+                    );
+                    setPolicyCap(
+                      String(getDefaultEarnedLeaveCapForEstablishment(policyEst, nextAge))
+                    );
+                    setPolicyDivisorIsCustom(false);
+                    setPolicyCapIsCustom(false);
+                  }}
+                  options={[
+                    { value: 'adult', label: t('leaves.age_adult') },
+                    { value: 'adolescent', label: t('leaves.age_adolescent') },
+                  ]}
+                  menuMinWidth={190}
                   className="w-full min-w-0 text-xs sm:text-sm"
                 />
               </div>
@@ -1449,7 +1501,10 @@ export const LeavesPage: React.FC = () => {
                   min={1}
                   max={60}
                   value={policyDivisor}
-                  onChange={(e) => setPolicyDivisor(e.target.value)}
+                  onChange={(e) => {
+                    setPolicyDivisor(e.target.value);
+                    setPolicyDivisorIsCustom(true);
+                  }}
                   className="app-input w-full min-w-0 text-xs sm:text-sm tabular-nums"
                 />
               </div>
@@ -1462,9 +1517,17 @@ export const LeavesPage: React.FC = () => {
                   min={1}
                   max={366}
                   value={policyCap}
-                  onChange={(e) => setPolicyCap(e.target.value)}
+                  onChange={(e) => {
+                    setPolicyCap(e.target.value);
+                    setPolicyCapIsCustom(true);
+                  }}
                   className="app-input w-full min-w-0 text-xs sm:text-sm tabular-nums"
                 />
+                {!isStatutoryEarnedLeaveCapDefined(policyEst) && (
+                  <p className="mt-1 text-[10px] font-medium text-[var(--text-muted)]">
+                    {t('leaves.capConfigurableNote')}
+                  </p>
+                )}
               </div>
               <div className="min-w-0 flex flex-col justify-end">
                 <label className="block text-[11px] sm:text-xs font-bold leading-snug text-[var(--text-secondary)] mb-1">

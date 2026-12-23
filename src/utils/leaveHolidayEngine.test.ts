@@ -215,7 +215,7 @@ test('TEST C: Earned Leave accrual excludes absent, unpaid leave, OT-only duty, 
   assert.equal(el.remainingDays, 0);
 });
 
-test('TEST D: Earned Leave carry-forward honors factory cap (40) and refused-leave cap (60)', () => {
+test('TEST D: Earned Leave carry-forward honors factory ordinary cap (40) and preserves refused leave beyond cap (Sec. 117(7))', () => {
   const elFactory = calculateAuthoritativeEarnedLeave({
     joinDate: '2020-01-01',
     asOfDate: '2026-12-31',
@@ -234,8 +234,11 @@ test('TEST D: Earned Leave carry-forward honors factory cap (40) and refused-lea
     maxAccumulationCap: 40,
     refusedLeaveAdjustments: 15,
   });
-  assert.equal(elRefused.maxAccumulationCap, 60);
-  assert.equal(elRefused.remainingDays, 60);
+  assert.equal(elRefused.maxAccumulationCap, 40);
+  assert.equal(elRefused.refusedLeaveProtectedDays, 15);
+  assert.equal(elRefused.effectiveCapWithRefused, 55);
+  assert.equal(elRefused.cappedAtLimit, true);
+  assert.equal(elRefused.remainingDays, 55);
 });
 
 test('TEST E: Maternity eligibility checks 6-month service and 2026 120-day vs legacy 112-day rule', () => {
