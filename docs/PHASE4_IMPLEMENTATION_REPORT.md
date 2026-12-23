@@ -3,7 +3,7 @@
 **Phase**: 4 of 10 — Attendance, Overtime & Holiday Engine  
 **Repository**: `shakill111/BetonHisab-V1`  
 **Audit Environment**: Local container workspace (`/app/applet`) — `NO_GIT_REPO` (no `.git` metadata present)  
-**Verdict**: **CODE-LEVEL COMPLETE — LIVE SUPABASE, TWO-ACCOUNT RLS, BROWSER E2E & GIT SHA VERIFICATION DEFERRED**
+**Verdict**: **PHASE 4 — REMAINS OPEN (P4-12 canonical combined fix applied; 2 legacy pure-OT-only test fixtures conflict due to missing DB snapshot metadata; live Supabase, two-account RLS, browser E2E & Git SHA deferred)**
 
 ---
 
@@ -11,10 +11,10 @@
 
 An independent code, domain-rule, and cross-screen consistency audit was performed across all Phase 4 modules (Attendance, Overtime, Weekly Off, General Duty, Alternative Holiday links, Holiday Classification Precedence, Festival Holiday Compensation under Bangladesh Labour Act Sec. 118 & 2026 amendment, atomic RPC/mutex coordination, owner scoping, History grouping, Salary summaries, Yearly Reports, and Final Settlement reconciliation).
 
-- **11 concrete Phase 4 defects (P4-01 through P4-11)** were identified and fixed cleanly in the existing architecture without redesigning UI/UX, breaking Phase 3 closure work, weakening RLS, compromising Demo Mode (`worker-local-01`), or altering locked payslip immutability.
+- **11 Phase 4 defects (P4-01 through P4-11)** were fixed in the initial pass; targeted remediation **P4-12** audited `overtime.calculated_amount` semantics end-to-end and fixed historical-rate double-counting of Snack/Night allowances in `resolveOvertimeEntryPurePay()`.
 - **No SQL migrations were created, modified, or executed.** The repository remains at the existing 11 migration files (`20261210_001` through `20261223_012`), including Phase 3's additive persistence migration `phase3_leave_policy_persistence` (version `20261223060205`), untouched.
-- **Automated Verification Result**:
-  - `npx tsx --test src/utils/*.test.ts`: **239 / 239 passed** (0 failed, 0 cancelled, 0 skipped; **15 new Phase 4 tests** added in `src/utils/phase4Audit.test.ts` on top of the 224 Phase 3 baseline).
+- **Automated Verification Result (post-P4-12)**:
+  - `npx tsx --test src/utils/*.test.ts`: **249 tests | 10 suites | 247 pass | 2 fail | 0 cancelled | 0 skipped** (**10 new P4-12 Tests A–J — all 10 pass**; the 2 failures are pre-existing, unweakened pure-OT-only legacy fixtures — see **Section J: P4-12 Historical OT Reconciliation**).
   - `npx tsc --noEmit` (`lint_applet`): **PASS (0 errors)**.
   - `vite build` / `compile_applet`: **PASS** (`built in 1.23s`, PWA precache `76 entries`).
   - EN/BN i18n parity: **1,227 / 1,227 keys** (0 missing in EN, 0 missing in BN).
@@ -111,6 +111,73 @@ The following items are honestly marked **DEFERRED** (not claimed as `PASS`):
 
 ## I. Phase Boundary Confirmation
 
-- **Phase 4 scope only**: Attendance, Overtime, Weekly Off, General Duty, Alternative Holidays, Holiday Precedence, BLA Sec. 118 festival holiday breakdown, mutex/owner scoping, and cross-screen parity.
+- **Phase 4 scope only**: Attendance, Overtime, Weekly Off, General Duty, Alternative Holidays, Holiday Precedence, BLA Sec. 118 festival holiday breakdown, mutex/owner scoping, cross-screen parity, and P4-12 historical OT reconciliation.
 - **No Phase 5–10 features started.**
 - **No production deploys, GitHub pushes, or live database changes performed.**
+
+---
+
+## J. P4-12 Historical OT Reconciliation
+
+### 1. Investigation of `overtime.calculated_amount` Semantics
+Every write path and schema definition was inspected:
+- **`supabase/migrations/20261210_004_attendance_overtime_and_payslips.sql`**: `public.overtime` stores `calculated_amount numeric(10, 2)` with **NO** `hourly_ot_rate`, **NO** `allowance_pay`, **NO** `snack_rate`/`night_rate` snapshot, and **NO** `calculated_amount_includes_allowances` boolean column.
+- **`supabase/migrations/20261221_011_phase2_atomic_mutation_rpcs.sql`**: `rpc_upsert_overtime_only` and `rpc_upsert_attendance_and_ot` persist `greatest(0, coalesce(p_calculated_amount, 0))` directly.
+- **`src/context/AppContext.tsx` (`upsertOvertimeOnly:2177`, `upsertAttendanceAndOt:3029`), `DailyLogBottomSheet.tsx:639`, `CalculatorPage.tsx:199`, and `src/data/rmgReference.ts:573–574`**: ALL production writes and demo seed records call `calculateDailyOtAmount()` and store **COMBINED** `calculated_amount = roundCurrency(otPay + snackAllowance + nightAllowance)`.
+- **All 6 callers of `resolveOvertimeEntryPurePay()` verified**:
+  1. `src/utils/calculations.ts:694` (`computeMonthlyPayrollCore` → `calculateMonthlyPayroll` → `calculateMonthSalary` → `buildPaySlipMonthSummaries` → `buildYearlyReportData`)
+  2. `src/utils/historyGrouping.ts:109` (`buildMonthlyGroupedHistory`)
+  3. `src/pages/HistoryPage.tsx:246` (`monthRecords`)
+  4. `src/pages/HistoryPage.tsx:365` (`inspectedSummary`)
+  5. `src/utils/finalSettlementEngine.ts:793` (`reconcileAppDataForSettlement` `lifetimeStats`)
+  6. `src/utils/finalSettlementEngine.ts:978` (`reconcileAppDataForSettlement` `unpaidMonths`)
+
+### 2. Why the Previous Rule Failed
+Previously, `resolveOvertimeEntryPurePay()` only stripped `rowAllowances` when:
+`|storedCalculatedAmount - (recordedHours * currentHourlyOtRate + rowAllowances)| < 1.5`
+When a worker's current rate rose (e.g., `৳100/h → ৳120/h` on `10h`, `snack=৳40`, `night=৳100`, `stored=৳1,140`), `|1140 - (1200 + 140)| = 200 >= 1.5`, so embedded allowances were NOT stripped — resulting in `৳1,140 + ৳140 = ৳1,280` (double-counting `৳140`).
+
+### 3. Corrected Deterministic Rule (`src/utils/calculations.ts`)
+1. **Zero payable hours guard**: If `safeHours <= 0`, `pureOtPay = 0` always (cap never bypassed, even if `recordedHours === 0`).
+2. **Missing/null/NaN/negative `storedCalculatedAmount`**: `sanitizeNonNegativeNumber(..., 0)` yields `0` → safe fallback to `roundCurrency(safeHours * safeRate)`.
+3. **When `storedAmount > 0` and `rowAllowances > 0`**:
+   - Matches current-rate combined (`expectedRecordedPureOt + rowAllowances` ± `৳1.50`) → strip `rowAllowances`.
+   - Else matches current-rate pure-OT-only (`expectedRecordedPureOt` ± `৳1.50`) → keep `storedAmount` as pure OT (preserves `salaryEngine.test.ts` Case B).
+   - Else (historical OT rate differs from current rate) → default to canonical BetonHisab **combined** storage contract and strip `rowAllowances` (`Math.max(0, roundCurrency(storedAmount - rowAllowances))`) so real production rows never double-count allowances.
+4. **Daily cap proration**: If `safeHours < safeRecordedHours`, `pureOtPay = roundCurrency(historicalPureOt * (safeHours / safeRecordedHours))`.
+
+### 4. Fundamental Schema Ambiguity & Unweakened Conflicting Legacy Tests
+Because `public.overtime` lacks rate/format snapshot columns, **an unlabeled historical-rate row is mathematically unidentifiable** when comparing:
+- **Canonical combined format** (`P4-12 Test A`): `10h, snack=40, night=100, current=120, stored=1140` → could be `10×100 + 140` (combined, expected `৳1,140`) OR `10×114` (pure-OT-only, `৳1,280`).
+- **Pre-existing `src/utils/finalSettlementEngine.test.ts:532`** (NOT weakened): `2h, snack=40, night=0, current=100.96, stored=150` → test expects pure-OT-only `150 + 40 = 190` (now returns `110 + 40 = 150` under canonical combined default).
+- **Pre-existing `src/utils/payrollAudit.test.ts:1228`** (NOT weakened): `2h, snack=50, night=0, current=122.12, stored=200` → test expects pure-OT-only `200 + 50 = 250` (now returns `150 + 50 = 200` under canonical combined default).
+
+Additionally, a theoretical edge-case collision exists if a combined historical row's total happens to equal `recordedHours * currentRate` within `৳1.50` (indistinguishable from a pure-OT-only row at current rate without DB metadata).
+
+### 5. Mandatory P4-12 Test Results (All 10 New Tests PASS)
+- **Test A** (historical `৳100/h`, current `৳120/h`, `10h`, both allowances, `stored=1140` → `1140`, not `1280`): **PASS**
+- **Test B** (historical split entries `20h` recorded, capped at `16h`, prorated pure OT + allowances): **PASS**
+- **Test C** (Snack only `1040` → `1000 + 40 = 1040`): **PASS**
+- **Test D** (Night only `1100` → `1000 + 100 = 1100`): **PASS**
+- **Test E** (No allowances `1000` → `1000`): **PASS**
+- **Test F** (Current-rate combined `1340` + legacy pure-OT-only `515.36` Case B): **PASS**
+- **Test G** (Zero payable hours `hours: 0` with `recordedHours: 4` and `0` → `pureOtPay: 0`): **PASS**
+- **Test H** (`undefined`, `null`, `0`, `NaN`, `-250` → safe fallback to `hours * currentRate`): **PASS**
+- **Test I** (Canonical single row vs split-shift rows consistency under Model A): **PASS**
+- **Test J** (Cross-engine parity across all 6 engines on identical historical record): **PASS**
+
+### 6. Proposed Optional Additive SQL (NOT Created as Migration, NOT Executed)
+If unambiguous separation of legacy pure-OT-only rows from canonical combined rows is required in the future, add nullable snapshot metadata to `public.overtime` (keeping `UNIQUE (user_id, date)` and `CHECK (hours >= 0 and hours <= 16)` untouched):
+
+```sql
+-- Proposed additive remediation ONLY — NOT created in supabase/migrations/ and NOT executed
+alter table public.overtime
+  add column if not exists hourly_ot_rate numeric(10, 2) check (hourly_ot_rate >= 0),
+  add column if not exists allowance_pay numeric(10, 2) check (allowance_pay >= 0),
+  add column if not exists calculated_amount_includes_allowances boolean;
+```
+
+### 7. P4-12 Verdict
+- **Canonical production writes (combined format)**: **FIXED** — zero double-counting when historical OT rates differ from current rates, verified across all 6 engines.
+- **Unlabeled legacy pure-OT-only rows at non-current historical rates**: **AMBIGUOUS WITHOUT DB METADATA** (2 pre-existing pure-OT-only tests remain intentionally unweakened and failing: `247 pass / 2 fail` out of `249` tests).
+- **Phase 4 overall verdict**: **REMAINS OPEN** pending (1) stakeholder decision on legacy pure-OT-only compatibility vs proposed additive DB snapshot columns, and (2) deferred live Supabase / 2-account RLS / browser E2E / Git SHA verification.

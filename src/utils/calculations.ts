@@ -83,10 +83,29 @@ export function resolveAllowanceRates(
 }
 
 /**
- * Canonical OT reconciliation shared by salaryEngine and finalSettlementEngine.
- * Preserves historical stored calculated_amount when present and strips embedded
- * snack/night allowances cleanly (regardless of whether a WageGrade object is passed)
- * so allowances are never double-counted.
+ * Canonical OT reconciliation shared by payroll, salary, yearly report, history,
+ * and final settlement engines.
+ *
+ * Historical storage semantics (public.overtime has no rate/format snapshot column):
+ * - Canonical production writes (AppContext, atomic RPCs, demo seeds) ALWAYS store
+ *   combined `calculated_amount = roundCurrency(otPay + snackAllowance + nightAllowance)`.
+ * - Legacy pure-OT-only format (preserved for backward compatibility, e.g. salaryEngine.test.ts Case B)
+ *   stores `calculated_amount = roundCurrency(hours * hourlyOtRate)` without allowances.
+ *
+ * Deterministic rule when `storedAmount > 0`:
+ * 1. If `safeHours <= 0`, pure OT pay is ALWAYS `0` (cap never bypassed).
+ * 2. If `rowAllowances > 0`:
+ *    a. Matches current-rate combined (`expectedRecordedPureOt + rowAllowances` ± ৳1.50):
+ *       strip `rowAllowances`.
+ *    b. Else matches current-rate pure-OT-only (`expectedRecordedPureOt` ± ৳1.50):
+ *       keep `storedAmount` as pure OT (legacy format).
+ *    c. Else (historical OT rate differs from current rate):
+ *       default to canonical combined contract and strip `rowAllowances` (clamped at >= 0)
+ *       so historical OT rates remain preserved without double-counting allowances.
+ *       NOTE: Without a DB snapshot column (`hourly_ot_rate` or `includes_allowances`),
+ *       a combined historical row whose total happens to equal `recordedHours * currentRate`
+ *       within ৳1.50 cannot be unambiguously separated from a pure-OT-only row at current rate.
+ * 3. If `safeHours < safeRecordedHours`, prorate `historicalPureOt * (safeHours / safeRecordedHours)`.
  */
 export function resolveOvertimeEntryPurePay(params: {
   hours: number;
@@ -124,19 +143,28 @@ export function resolveOvertimeEntryPurePay(params: {
   const storedAmount = sanitizeNonNegativeNumber(params.storedCalculatedAmount, 0);
 
   let pureOtPay = expectedPureOt;
-  if (storedAmount > 0) {
-    // Strip embedded snack/night allowances relative to the ORIGINAL recorded hours
-    // so capping split-shift days neither double-counts allowances nor bypasses the cap.
+  if (safeHours <= 0) {
+    pureOtPay = 0;
+  } else if (storedAmount > 0) {
     let historicalPureOt = roundCurrency(storedAmount);
-    if (
-      rowAllowances > 0 &&
-      Math.abs(storedAmount - (expectedRecordedPureOt + rowAllowances)) < 1.5
-    ) {
-      historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
+    if (rowAllowances > 0) {
+      const matchesCombinedCurrent =
+        Math.abs(storedAmount - (expectedRecordedPureOt + rowAllowances)) < 1.5;
+      const matchesPureCurrent =
+        Math.abs(storedAmount - expectedRecordedPureOt) < 1.5;
+
+      if (matchesCombinedCurrent) {
+        historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
+      } else if (matchesPureCurrent) {
+        historicalPureOt = roundCurrency(storedAmount);
+      } else {
+        // P4-12: When historical OT rate differs from current rate, default to the
+        // canonical combined storage contract so allowances are never double-counted.
+        historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
+      }
     }
 
     if (safeHours < safeRecordedHours) {
-      // Enforce the daily payable-hour cap proportionally while preserving historical stored rates.
       pureOtPay =
         safeRecordedHours > 0
           ? roundCurrency(historicalPureOt * (safeHours / safeRecordedHours))

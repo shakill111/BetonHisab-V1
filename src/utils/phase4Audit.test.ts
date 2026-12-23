@@ -865,3 +865,398 @@ test('P4-07: DailyLogBottomSheet passes holiday_duty dutyType and ownerUserId sc
   assert.ok(src.includes('buildAlternativeHolidayLinks(attendance, todayIso, ownerUserId)'));
   assert.ok(src.includes('[attendance, entrySource, leavePolicy.weekly_off_day, overtime, ownerUserId]'));
 });
+
+// ============================================================================
+// P4-12: Historical OT Rate + Snack/Night Allowance Reconciliation (Tests A–J)
+// ============================================================================
+const P412_CURRENT_PROFILE: WorkerProfile = {
+  ...PROFILE,
+  custom_ot_rate: 120,
+  snack_bill_rate: 40,
+  night_bill_rate: 100,
+};
+
+test('P4-12 Test A: historical rate (৳100/h) vs current rate (৳120/h) with both allowances returns ৳1,140, not ৳1,280', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 1140, // 10 * 100 + 40 + 100
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.snackAllowance, 40);
+  assert.equal(res.nightAllowance, 100);
+  assert.equal(res.rowAllowances, 140);
+  assert.equal(res.combinedPay, 1140);
+});
+
+test('P4-12 Test B: historical rate split entries (20h recorded) capped at 16h/day prorates historical pure OT cleanly', () => {
+  const att: AttendanceRecord[] = [
+    {
+      id: 'p412-att-b',
+      user_id: OWNER,
+      date: '2026-07-02',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const ot: OvertimeRecord[] = [
+    {
+      id: 'p412-ot-b1',
+      user_id: OWNER,
+      date: '2026-07-02',
+      hours: 10,
+      snack_bill: true,
+      night_bill: true,
+      calculated_amount: 1140, // 10 * 100 + 40 + 100
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'p412-ot-b2',
+      user_id: OWNER,
+      date: '2026-07-02',
+      hours: 10,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 1040, // 10 * 100 + 40 -> capped to 6h => pure 600 + 40 snack
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-07',
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance: att,
+    overtime: ot,
+  });
+
+  assert.equal(payroll.recordedOtHours, 20);
+  assert.equal(payroll.payableOtHours, 16);
+  assert.equal(payroll.otAmount, 1600);
+  assert.equal(payroll.otBillsPay, 180); // 2 snacks (80) + 1 night (100)
+});
+
+test('P4-12 Test C: historical rate with Snack allowance only does not double-count Snack', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 1040, // 10 * 100 + 40
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.rowAllowances, 40);
+  assert.equal(res.combinedPay, 1040);
+});
+
+test('P4-12 Test D: historical rate with Night allowance only does not double-count Night', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: true,
+    storedCalculatedAmount: 1100, // 10 * 100 + 100
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.rowAllowances, 100);
+  assert.equal(res.combinedPay, 1100);
+});
+
+test('P4-12 Test E: historical rate with no allowances preserves exact historical pure OT', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: false,
+    storedCalculatedAmount: 1000, // 10 * 100
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.rowAllowances, 0);
+  assert.equal(res.combinedPay, 1000);
+});
+
+test('P4-12 Test F: current-rate stored records keep exact calculation (combined and legacy pure-OT-only)', () => {
+  const combined = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 1340, // 10 * 120 + 40 + 100
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(combined.pureOtPay, 1200);
+  assert.equal(combined.rowAllowances, 140);
+  assert.equal(combined.combinedPay, 1340);
+
+  // Legacy pure-OT-only format matching current hourly rate (e.g., salaryEngine.test.ts Case B)
+  const legacyPure = resolveOvertimeEntryPurePay({
+    hours: 8,
+    recordedHours: 8,
+    hourlyOtRate: 64.42,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 515.36, // 8 * 64.42 (no allowances included)
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(legacyPure.pureOtPay, 515.36);
+  assert.equal(legacyPure.rowAllowances, 140);
+  assert.equal(legacyPure.combinedPay, 655.36);
+});
+
+test('P4-12 Test G: zero payable hours yields zero pure OT and never bypasses the cap', () => {
+  const cappedToZero = resolveOvertimeEntryPurePay({
+    hours: 0,
+    recordedHours: 4,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 440,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(cappedToZero.pureOtPay, 0);
+  assert.equal(cappedToZero.combinedPay, 40);
+
+  const zeroBoth = resolveOvertimeEntryPurePay({
+    hours: 0,
+    recordedHours: 0,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: false,
+    storedCalculatedAmount: 500,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(zeroBoth.pureOtPay, 0);
+  assert.equal(zeroBoth.combinedPay, 0);
+});
+
+test('P4-12 Test H: missing, null, NaN, or negative storedCalculatedAmount safely falls back to current rate', () => {
+  for (const invalid of [undefined, null, 0, Number.NaN, -250]) {
+    const res = resolveOvertimeEntryPurePay({
+      hours: 5,
+      recordedHours: 5,
+      hourlyOtRate: 120,
+      snackBill: true,
+      nightBill: false,
+      storedCalculatedAmount: invalid as number | null | undefined,
+      snackRate: 40,
+      nightRate: 100,
+    });
+    assert.equal(res.pureOtPay, 600);
+    assert.equal(res.rowAllowances, 40);
+    assert.equal(res.combinedPay, 640);
+  }
+});
+
+test('P4-12 Test I: single canonical (user_id, date) row and split-shift legacy rows remain consistent under Model A', () => {
+  const att: AttendanceRecord[] = [
+    {
+      id: 'p412-att-i',
+      user_id: OWNER,
+      date: '2026-07-05',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const canonicalRow: OvertimeRecord[] = [
+    {
+      id: 'p412-ot-canon',
+      user_id: OWNER,
+      date: '2026-07-05',
+      hours: 10,
+      snack_bill: true,
+      night_bill: true,
+      calculated_amount: 1140, // 10 * 100 + 140
+      duty_type: 'regular_ot',
+    },
+  ];
+  const splitRows: OvertimeRecord[] = [
+    {
+      id: 'p412-ot-s1',
+      user_id: OWNER,
+      date: '2026-07-05',
+      hours: 6,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 640, // 6 * 100 + 40
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'p412-ot-s2',
+      user_id: OWNER,
+      date: '2026-07-05',
+      hours: 4,
+      snack_bill: false,
+      night_bill: true,
+      calculated_amount: 500, // 4 * 100 + 100
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  const pCanon = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-07',
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance: att,
+    overtime: canonicalRow,
+  });
+  const pSplit = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-07',
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance: att,
+    overtime: splitRows,
+  });
+
+  assert.equal(pSplit.payableOtHours, pCanon.payableOtHours);
+  assert.equal(pSplit.otAmount, pCanon.otAmount);
+  assert.equal(pSplit.otBillsPay, pCanon.otBillsPay);
+  assert.equal(pSplit.otAmount, 1000);
+  assert.equal(pSplit.otBillsPay, 140);
+});
+
+test('P4-12 Test J: cross-engine parity for historical OT rate + allowances across all 6 engines', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'p412-att-j',
+      user_id: OWNER,
+      date: '2026-08-10',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'p412-ot-j',
+      user_id: OWNER,
+      date: '2026-08-10',
+      hours: 10,
+      snack_bill: true,
+      night_bill: true,
+      calculated_amount: 1140, // historical ৳100/h * 10 + ৳40 snack + ৳100 night
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  // 1. calculateMonthlyPayroll
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-08',
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+  });
+  assert.equal(payroll.payableOtHours, 10);
+  assert.equal(payroll.otAmount, 1000);
+  assert.equal(payroll.otBillsPay, 140);
+
+  // 2. calculateMonthSalary
+  const salary = calculateMonthSalary(OWNER, 8, 2026, {
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+  });
+  assert.equal(salary.otHours, 10);
+  assert.equal(salary.otAmount, 1000);
+  assert.equal(salary.allowances, 140);
+
+  // 3. buildPaySlipMonthSummaries
+  const summary = buildPaySlipMonthSummaries({
+    userId: OWNER,
+    selectedYear: 2026,
+    currentMonthYear: '2026-08',
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    paySlips: [],
+  }).find((m) => m.monthYear === '2026-08');
+  assert.ok(summary);
+  assert.equal(summary.otHours, 10);
+  assert.equal(summary.estimatedNet, salary.netPay);
+
+  // 4. buildYearlyReportData
+  const yearly = buildYearlyReportData({
+    userId: OWNER,
+    year: 2026,
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    paySlips: [],
+    language: 'en',
+  }).months.find((m) => m.monthYear === '2026-08');
+  assert.ok(yearly);
+  assert.equal(yearly.otHours, 10);
+  assert.equal(yearly.otAmount, 1000);
+  assert.equal(yearly.allowances, 140);
+  assert.equal(yearly.otAndAllowances, 1140);
+
+  // 5. buildMonthlyGroupedHistory
+  const history = buildMonthlyGroupedHistory({
+    attendance,
+    overtime,
+    grade: GRADE,
+    ownerUserId: OWNER,
+    profile: P412_CURRENT_PROFILE,
+  }).find((g) => g.monthYear === '2026-08');
+  assert.ok(history);
+  assert.equal(history.totalOtHours, 10);
+  assert.equal(history.logs[0].payableOtHours, 10);
+  assert.equal(history.logs[0].breakdown.otComponent, 1140);
+
+  // 6. reconcileAppDataForSettlement
+  const settlement = reconcileAppDataForSettlement({
+    profile: P412_CURRENT_PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves: [],
+    holidayEvents: [],
+    leaveAdjustments: [],
+    paySlips: [],
+    joinDate: '2024-01-01',
+    separationDate: '2026-08-31',
+    userId: OWNER,
+  });
+  assert.equal(settlement.lifetimeStats.totalOtHours, 10);
+  assert.equal(settlement.lifetimeStats.totalOtAndBillPay, 1140);
+  const augUnpaid = settlement.unpaid.unpaidMonths.find((m) => m.monthYear === '2026-08');
+  assert.ok(augUnpaid);
+  assert.equal(augUnpaid.otHours, 10);
+  assert.equal(augUnpaid.snackNightPay, 140);
+});
+

@@ -20,11 +20,13 @@ Use this checklist for automated regression tracking and manual live-environment
 - [x] **P4-09**: `calculations.ts` and `salaryEngine.ts` expose `festivalHolidaySubstituteHolidaysEarned` (1/day), `festivalHolidayCompensatoryWageDays` (2/day), and `festivalHolidayCompensatoryWageEstimate` separately without double-counting legacy `holidayDutyBonus`.
 - [x] **P4-10**: Custom `weeklyOffDay` threaded through `salaryEngine.ts` (`buildPaySlipMonthSummaries`), `SalaryPage.tsx`, `yearlyReportEngine.ts`, and `ReportsPage.tsx`.
 - [x] **P4-11**: `AppContext.tsx` `savePaySlip` filters `curState.paySlips` by `belongsToOwner(p.user_id, userId)` before calling `canSavePaySlipForMonth`.
-- [x] **Parity**: Shared OT/bill/holiday fields match identically across Dashboard payroll, Salary summary/detail, and Yearly Reports; locked payslips remain immutable; Demo Mode (`worker-local-01`) stays strictly isolated.
-- [x] **Suite**: `npx tsx --test src/utils/*.test.ts` — **239/239 PASS** (0 fail, 0 skipped).
+- [x] **P4-12 (Tests A–J)**: Historical OT rate + Snack/Night allowance reconciliation fixed for canonical combined storage format (`1140 -> 1000 + 140`, NOT `1280`), daily cap proration, zero-payable-hour guard, invalid-amount fallback, Model A consistency, and 6-engine parity all pass.
+- [ ] **P4-12 (Legacy Format Conflict — Open)**: 2 pre-existing pure-OT-only fixtures at non-current historical rates (`finalSettlementEngine.test.ts:532`, `payrollAudit.test.ts:1228`) remain intentionally unweakened and failing because `public.overtime` lacks snapshot columns (`hourly_ot_rate`, `allowance_pay`, `calculated_amount_includes_allowances`).
+- [x] **Parity**: Shared OT/bill/holiday fields match identically across Dashboard payroll, Salary summary/detail, Yearly Reports, History, and Settlement; locked payslips remain immutable; Demo Mode (`worker-local-01`) stays strictly isolated.
+- [ ] **Suite**: `npx tsx --test src/utils/*.test.ts` — **247/249 PASS, 2 FAIL** (the 2 legacy unlabeled pure-OT-only fixtures above; all 25 Phase 4 tests including P4-12 Tests A–J PASS).
 - [x] **Types & Build**: `npx tsc --noEmit` PASS; `npm run build` PASS (`built in 1.23s`, PWA precache `76 entries`).
 - [x] **i18n**: EN/BN key parity **1,227 / 1,227** (0 missing keys).
-- [x] **SQL Safety**: **0** new SQL files, **0** modified historical migrations (`11` total), **0** live SQL executed.
+- [x] **SQL Safety**: **0** new SQL files, **0** modified historical migrations (`11` total), **0** live SQL executed (optional additive SQL proposed in report only).
 
 ## 2. Manual / Live-Environment Checks (DEFERRED)
 
