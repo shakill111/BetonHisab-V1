@@ -11,6 +11,9 @@
 --   signatures so PostgREST never encounters ambiguous overload resolution.
 -- - On conflict (user_id, date), the three metadata columns always reflect the write that
 --   produced calculated_amount so stale rate/format metadata can never pair with a new total.
+-- - Preserves live ACL on both recreated functions: owner (postgres) retains full ownership
+--   and EXECUTE; explicit GRANT EXECUTE to authenticated, service_role; explicit REVOKE ALL
+--   from public, anon. No RLS policies, table grants, or unrelated objects are modified.
 
 begin;
 
@@ -206,7 +209,7 @@ revoke all on function public.rpc_upsert_overtime_only(
 ) from public, anon;
 grant execute on function public.rpc_upsert_overtime_only(
   date, numeric, boolean, boolean, numeric, text, text, text, text, integer, boolean, boolean, numeric, numeric, boolean
-) to authenticated;
+) to authenticated, service_role;
 
 -- 4. Replace rpc_upsert_attendance_and_ot with 3 optional trailing metadata parameters
 drop function if exists public.rpc_upsert_attendance_and_ot(
@@ -413,6 +416,6 @@ revoke all on function public.rpc_upsert_attendance_and_ot(
 ) from public, anon;
 grant execute on function public.rpc_upsert_attendance_and_ot(
   date, text, text, boolean, text, date, text, date, numeric, boolean, boolean, numeric, text, text, text, text, integer, numeric, numeric, boolean
-) to authenticated;
+) to authenticated, service_role;
 
 commit;

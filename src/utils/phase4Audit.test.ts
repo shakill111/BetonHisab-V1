@@ -1732,37 +1732,81 @@ test('P4-13 Test 15: all demo overtime seeds carry explicit valid snapshot metad
   }
 });
 
-test('P4-13 Test 16: static verification of migration 013 SQL (additive, idempotent, SECURITY INVOKER, no data rewrite)', () => {
+test('P4-13 Test 16: static verification of migration 013 SQL (signatures, ACL preserving service_role, SECURITY INVOKER, no data rewrite, no RLS change)', () => {
   const sqlPath = resolve(
     process.cwd(),
     'supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql'
   );
   const sql = readFileSync(sqlPath, 'utf8');
-
-  // 3 additive nullable columns + non-negative CHECK constraints
-  assert.match(sql, /add column if not exists hourly_ot_rate numeric\(10, 2\) null/i);
-  assert.match(sql, /add column if not exists allowance_pay numeric\(10, 2\) null/i);
-  assert.match(sql, /add column if not exists calculated_amount_includes_allowances boolean null/i);
-  assert.match(sql, /overtime_hourly_ot_rate_check/i);
-  assert.match(sql, /overtime_allowance_pay_check/i);
-
-  // Both atomic OT RPCs replaced with pinned search_path, SECURITY INVOKER, auth.uid(), and strict grants
-  assert.match(sql, /create or replace function public\.rpc_upsert_overtime_only\(/i);
-  assert.match(sql, /create or replace function public\.rpc_upsert_attendance_and_ot\(/i);
-  assert.equal((sql.match(/^\s*security invoker\s*$/gim) ?? []).length, 2);
-  assert.equal((sql.match(/set search_path = public, pg_temp/gi) ?? []).length, 2);
-  assert.equal((sql.match(/auth\.uid\(\)/gi) ?? []).length >= 2, true);
-  assert.equal((sql.match(/from public, anon;/gi) ?? []).length, 2);
-  assert.equal((sql.match(/to authenticated;/gi) ?? []).length, 2);
-
-  // No data rewrites, destructive DDL, privilege escalation, or secrets (check executable SQL, ignoring comments)
   const sqlNoComments = sql.replace(/--.*$/gm, '');
+  const normalizeWs = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const norm = normalizeWs(sqlNoComments);
+
+  // Additive nullable columns + non-negative CHECK constraints
+  assert.match(sqlNoComments, /add column if not exists hourly_ot_rate numeric\(10, 2\) null/i);
+  assert.match(sqlNoComments, /add column if not exists allowance_pay numeric\(10, 2\) null/i);
+  assert.match(sqlNoComments, /add column if not exists calculated_amount_includes_allowances boolean null/i);
+  assert.match(sqlNoComments, /overtime_hourly_ot_rate_check/i);
+  assert.match(sqlNoComments, /overtime_allowance_pay_check/i);
+
+  const oldOtOnlySig =
+    'date, numeric, boolean, boolean, numeric, text, text, text, text, integer, boolean, boolean';
+  const newOtOnlySig =
+    'date, numeric, boolean, boolean, numeric, text, text, text, text, integer, boolean, boolean, numeric, numeric, boolean';
+  const oldAttOtSig =
+    'date, text, text, boolean, text, date, text, date, numeric, boolean, boolean, numeric, text, text, text, text, integer';
+  const newAttOtSig =
+    'date, text, text, boolean, text, date, text, date, numeric, boolean, boolean, numeric, text, text, text, text, integer, numeric, numeric, boolean';
+
+  // 1. Both old exact signatures are dropped
+  assert.ok(norm.includes(`drop function if exists public.rpc_upsert_overtime_only( ${oldOtOnlySig} );`));
+  assert.ok(norm.includes(`drop function if exists public.rpc_upsert_attendance_and_ot( ${oldAttOtSig} );`));
+
+  // 2. Both new exact signatures are created (15 args and 20 args)
+  assert.match(sqlNoComments, /create or replace function public\.rpc_upsert_overtime_only\([\s\S]*?p_hourly_ot_rate numeric default null,[\s\S]*?p_allowance_pay numeric default null,[\s\S]*?p_calculated_amount_includes_allowances boolean default null\s*\)/i);
+  assert.match(sqlNoComments, /create or replace function public\.rpc_upsert_attendance_and_ot\([\s\S]*?p_hourly_ot_rate numeric default null,[\s\S]*?p_allowance_pay numeric default null,[\s\S]*?p_calculated_amount_includes_allowances boolean default null\s*\)/i);
+
+  // 3. authenticated and service_role receive EXECUTE on both exact new signatures
+  assert.ok(
+    norm.includes(`grant execute on function public.rpc_upsert_overtime_only( ${newOtOnlySig} ) to authenticated, service_role;`)
+  );
+  assert.ok(
+    norm.includes(`grant execute on function public.rpc_upsert_attendance_and_ot( ${newAttOtSig} ) to authenticated, service_role;`)
+  );
+  assert.equal((sqlNoComments.match(/\bservice_role\b/gi) ?? []).length, 2, 'service_role must appear ONLY in the two explicit GRANT EXECUTE statements');
+
+  // 4. PUBLIC and anon do NOT receive EXECUTE on either recreated function
+  assert.ok(
+    norm.includes(`revoke all on function public.rpc_upsert_overtime_only( ${newOtOnlySig} ) from public, anon;`)
+  );
+  assert.ok(
+    norm.includes(`revoke all on function public.rpc_upsert_attendance_and_ot( ${newAttOtSig} ) from public, anon;`)
+  );
+  assert.doesNotMatch(sqlNoComments, /\bgrant\b[^;]*\bto\s+[^;]*\b(public|anon)\b/i);
+
+  // 5. Both functions remain SECURITY INVOKER (no SECURITY DEFINER)
+  assert.equal((sqlNoComments.match(/^\s*security invoker\s*$/gim) ?? []).length, 2);
+  assert.doesNotMatch(sqlNoComments, /security definer/i);
+
+  // 6. search_path remains public, pg_temp on both functions
+  assert.equal((sqlNoComments.match(/set search_path = public, pg_temp/gi) ?? []).length, 2);
+
+  // 7. auth.uid() authentication guard remains in both functions
+  assert.equal((sqlNoComments.match(/v_uid uuid := auth\.uid\(\);/gi) ?? []).length, 2);
+  assert.equal((sqlNoComments.match(/if v_uid is null then\s+raise exception 'NOT_AUTHENTICATED'/gi) ?? []).length, 2);
+
+  // 8. No existing table data is rewritten or destroyed
   assert.doesNotMatch(sqlNoComments, /\bupdate\s+public\.overtime\b/i);
   assert.doesNotMatch(sqlNoComments, /\bdrop\s+table\b/i);
   assert.doesNotMatch(sqlNoComments, /\bdrop\s+constraint\b/i);
   assert.doesNotMatch(sqlNoComments, /\btruncate\b/i);
-  assert.doesNotMatch(sqlNoComments, /security definer/i);
-  assert.doesNotMatch(sqlNoComments, /service_role/i);
+
+  // 9. No existing RLS policies or unrelated grants/ownership are modified
+  assert.doesNotMatch(sqlNoComments, /\b(create|alter|drop)\s+policy\b/i);
+  assert.doesNotMatch(sqlNoComments, /\b(enable|disable)\s+row\s+level\s+security\b/i);
+  assert.doesNotMatch(sqlNoComments, /\b(grant|revoke)\b[^;]*\bon\s+(table|schema|database|all\s+tables|all\s+functions)\b/i);
+  assert.doesNotMatch(sqlNoComments, /\balter\s+function\b/i);
+  assert.doesNotMatch(sqlNoComments, /\bowner\s+to\b/i);
 });
 
 test('P4-13 Test 17: AppContext persists all 3 metadata fields across all OT write paths and calculations.ts removes current-rate pure-OT heuristic', () => {

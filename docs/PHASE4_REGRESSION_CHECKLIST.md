@@ -22,16 +22,17 @@ Use this checklist for automated regression tracking and manual live-environment
 - [x] **P4-11**: `AppContext.tsx` `savePaySlip` filters `curState.paySlips` by `belongsToOwner(p.user_id, userId)` before calling `canSavePaySlipForMonth`.
 - [x] **P4-12 (Tests A–J)**: Historical OT rate + Snack/Night allowance reconciliation fixed for canonical combined storage format (`1140 -> 1000 + 140`, NOT `1280`), daily cap proration, zero-payable-hour guard, invalid-amount fallback, Model A consistency, and 6-engine parity all pass.
 - [x] **P4-13 (Snapshot Metadata & Deterministic Precedence)**: Added `hourly_ot_rate`, `allowance_pay`, and `calculated_amount_includes_allowances` across `OvertimeRecord`, `AppContext.tsx` (RPCs, 2-step legacy fallbacks, reconciliation, state, hydration normalization), demo seeds, and all 6 `resolveOvertimeEntryPurePay()` call sites; removed current-rate pure-OT heuristic (`matchesPureCurrent` / `matchesCombinedCurrent`); tagged legacy pure-OT-only fixtures explicitly without changing expected monetary values.
-- [x] **P4-13 (Tests 1–17)**: All 17 new unit, integration, profile-rate-change immutability, demo seed, migration 013 static security, and AppContext write-path checks PASS.
+- [x] **P4-13 (Tests 1–17)**: All 17 new unit, integration, profile-rate-change immutability, demo seed, migration 013 static security/ACL (including `service_role` + `authenticated` EXECUTE preservation, `PUBLIC`/`anon` revoke, old/new exact signatures, no RLS/unrelated grant changes), and AppContext write-path checks PASS.
+- [x] **P4-13 (Migration 013 ACL Correction)**: Both recreated RPCs explicitly preserve `postgres` owner execution, `authenticated` EXECUTE, and `service_role` EXECUTE while revoking `PUBLIC` and `anon`.
 - [x] **Parity**: Shared OT/bill/holiday fields match identically across Dashboard payroll, Salary summary/detail, Yearly Reports, History, and Settlement; locked payslips remain immutable; Demo Mode (`worker-local-01`) stays strictly isolated.
 - [x] **Suite**: `npx tsx --test src/utils/*.test.ts` — **266/266 PASS, 0 FAIL, 0 SKIPPED**.
 - [x] **Types & Build**: `npx tsc --noEmit` (`lint_applet`) PASS; `compile_applet` PASS.
 - [x] **i18n**: EN/BN key parity **1,227 / 1,227** (0 missing keys).
-- [x] **SQL Safety**: **1** additive, idempotent SQL migration created (`supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql`), **0** modified historical migrations (`12` total), **0** data rewrites, **0** live SQL executed.
+- [x] **SQL Safety**: **1** additive, idempotent SQL migration created (`supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql`), **0** modified historical migrations (`12` total), **0** data rewrites, **0** RLS/unrelated grant changes, **0** live SQL executed.
 
 ## 2. Manual / Live-Environment Checks (DEFERRED)
 
-- [ ] **Apply Migration 013 on Live Supabase**: Manually run `supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql` in Supabase SQL Editor and confirm new columns, CHECK constraints, and updated 15-arg / 20-arg RPC signatures exist with zero overload ambiguity.
+- [ ] **Apply Migration 013 on Live Supabase**: Manually run `supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql` in Supabase SQL Editor and confirm new columns, CHECK constraints, 15-arg / 20-arg RPC signatures, and final ACLs (`postgres`, `authenticated`, `service_role` EXECUTE; no `PUBLIC`/`anon` EXECUTE) with zero overload ambiguity.
 
 - [ ] **Live Supabase RPCs**: Verify `rpc_mark_quick_attendance`, `rpc_upsert_overtime_only`, `rpc_upsert_attendance_and_ot`, and `rpc_delete_day_log` execute atomically on a real authenticated account (including `absent` deleting OT and `holiday_duty` storing `duty_type = 'holiday_duty'`).
 - [ ] **Two-Account RLS Isolation**: Confirm Account A cannot read, edit, delete, or save over Account B's attendance, overtime, holiday events, or payslips.
