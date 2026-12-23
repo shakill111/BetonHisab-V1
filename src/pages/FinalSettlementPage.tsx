@@ -49,16 +49,19 @@ import {
   calculateEarnedLeaveFromAttendance,
   calculateFinalSettlement,
   formatSettlementShareText,
-  getDefaultEarnedLeaveCap,
   getDefaultEarnedLeaveDivisor,
   isTemporaryWorkerCategory,
+  parsePersistedSettlementPrefs,
   reconcileAppDataForSettlement,
+  resolveInitialSettlementLeaveCap,
   resolveRequiredNoticeDays,
+  resolveSettlementEarnedLeaveCapFromPolicy,
   type EarnedLeaveDivisor,
-  type EarnedLeaveMaxCap,
   type EarnedLeaveSourceMode,
   type GratuityPolicy,
+  type PersistedSettlementPrefs,
   type SeparationReason,
+  type SettlementCapSource,
   type SettlementWageBase,
   type WorkerCategory,
 } from '../utils/finalSettlementEngine';
@@ -82,15 +85,6 @@ const WORKER_CATEGORY_OPTIONS: WorkerCategory[] = [
   'temporary_other',
 ];
 
-interface PersistedSettlementPrefs {
-  workerCategory?: WorkerCategory;
-  gratuityPolicy?: GratuityPolicy;
-  noticePayWageBase?: SettlementWageBase;
-  leaveEncashmentWageBase?: SettlementWageBase;
-  leaveDivisor?: EarnedLeaveDivisor;
-  leaveMaxCap?: EarnedLeaveMaxCap;
-}
-
 function getSettlementPrefsKey(userId?: string): string {
   return `bh_settlement_prefs_v1_${userId || 'guest'}`;
 }
@@ -110,42 +104,7 @@ function readSettlementPrefs(userId?: string): PersistedSettlementPrefs {
     if (!store) return {};
     const raw = store.getItem(getSettlementPrefsKey(userId));
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const prefs: PersistedSettlementPrefs = {};
-    if (
-      parsed.workerCategory === 'permanent_monthly' ||
-      parsed.workerCategory === 'permanent_other' ||
-      parsed.workerCategory === 'temporary_monthly' ||
-      parsed.workerCategory === 'temporary_other'
-    ) {
-      prefs.workerCategory = parsed.workerCategory;
-    } else if (parsed.workerCategory === 'temporary') {
-      prefs.workerCategory = 'temporary_monthly';
-    }
-    if (
-      parsed.gratuityPolicy === 'statutory' ||
-      parsed.gratuityPolicy === 'gratuity_auto' ||
-      parsed.gratuityPolicy === 'gratuity_30' ||
-      parsed.gratuityPolicy === 'gratuity_45'
-    ) {
-      prefs.gratuityPolicy = parsed.gratuityPolicy;
-    }
-    if (parsed.noticePayWageBase === 'basic_da' || parsed.noticePayWageBase === 'gross') {
-      prefs.noticePayWageBase = parsed.noticePayWageBase;
-    }
-    if (
-      parsed.leaveEncashmentWageBase === 'basic_da' ||
-      parsed.leaveEncashmentWageBase === 'gross'
-    ) {
-      prefs.leaveEncashmentWageBase = parsed.leaveEncashmentWageBase;
-    }
-    if (parsed.leaveDivisor === 14 || parsed.leaveDivisor === 15 || parsed.leaveDivisor === 18) {
-      prefs.leaveDivisor = parsed.leaveDivisor;
-    }
-    if (parsed.leaveMaxCap === 40 || parsed.leaveMaxCap === 60 || parsed.leaveMaxCap === 80) {
-      prefs.leaveMaxCap = parsed.leaveMaxCap;
-    }
-    return prefs;
+    return parsePersistedSettlementPrefs(JSON.parse(raw));
   } catch {
     return {};
   }
@@ -180,6 +139,7 @@ export const FinalSettlementPage: React.FC = () => {
   );
 
   const initialPrefs = useMemo(() => readSettlementPrefs(user?.id), [user?.id]);
+  const prefsHydratedUserRef = useRef<string | undefined>(user?.id);
 
   const initialJoinDate = profile.join_date || '2024-02-01';
   const [joinDate, setJoinDate] = useState<string>(initialJoinDate);
@@ -305,6 +265,23 @@ export const FinalSettlementPage: React.FC = () => {
     ]
   );
 
+  const policyCapResolution = useMemo(
+    () => resolveSettlementEarnedLeaveCapFromPolicy(leavePolicy),
+    [
+      leavePolicy.earned_leave_max_cap,
+      leavePolicy.earned_leave_max_cap_is_custom,
+      leavePolicy.establishment_type,
+      leavePolicy.worker_age_category,
+    ]
+  );
+
+  const initialCapResolution = useMemo(
+    () => resolveInitialSettlementLeaveCap(initialPrefs, leavePolicy),
+    // Initial snapshot only; subsequent user/policy transitions handled via effect below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
   // Earned Leave Auto-Calculator State (Establishment + age + date-aware BLA Sec. 117 defaults)
   const [leaveDivisor, setLeaveDivisor] = useState<EarnedLeaveDivisor>(
     () =>
@@ -315,13 +292,14 @@ export const FinalSettlementPage: React.FC = () => {
         leavePolicy.establishment_type
       )
   );
-  const [leaveMaxCap, setLeaveMaxCap] = useState<EarnedLeaveMaxCap>(
-    () =>
-      initialPrefs.leaveMaxCap ??
-      getDefaultEarnedLeaveCap(
-        leavePolicy.establishment_type,
-        leavePolicy.worker_age_category
-      )
+  const [leaveMaxCap, setLeaveMaxCap] = useState<number | null>(
+    () => initialCapResolution.capDays
+  );
+  const [leaveMaxCapIsExplicit, setLeaveMaxCapIsExplicit] = useState<boolean>(
+    () => initialCapResolution.isExplicitUiOverride
+  );
+  const [leaveMaxCapSource, setLeaveMaxCapSource] = useState<SettlementCapSource>(
+    () => initialCapResolution.source
   );
   const [leaveSourceMode, setLeaveSourceMode] = useState<EarnedLeaveSourceMode>('hybrid');
   const [autoSyncLeaveFromTenure, setAutoSyncLeaveFromTenure] = useState<boolean>(true);
@@ -342,12 +320,7 @@ export const FinalSettlementPage: React.FC = () => {
           separationDate,
           leavePolicy.establishment_type
         ),
-      maxCapDays:
-        initialPrefs.leaveMaxCap ??
-        getDefaultEarnedLeaveCap(
-          leavePolicy.establishment_type,
-          leavePolicy.worker_age_category
-        ),
+      maxCapDays: initialCapResolution.capDays,
       establishmentType: leavePolicy.establishment_type,
       ageCategory: leavePolicy.worker_age_category,
       referenceDateIso: separationDate,
@@ -356,8 +329,54 @@ export const FinalSettlementPage: React.FC = () => {
     return String(initCalc.remainingDays);
   });
 
-  // Persist user's policy & employment category choices per account so reloads don't reset them
+  // Re-hydrate preferences cleanly on account switch so User A prefs never leak into User B
   useEffect(() => {
+    if (prefsHydratedUserRef.current === user?.id) return;
+    const nextPrefs = readSettlementPrefs(user?.id);
+    const nextCap = resolveInitialSettlementLeaveCap(nextPrefs, leavePolicy);
+    setWorkerCategory(nextPrefs.workerCategory ?? 'permanent_monthly');
+    setGratuityPolicy(nextPrefs.gratuityPolicy ?? 'statutory');
+    setNoticePayWageBase(nextPrefs.noticePayWageBase ?? 'basic_da');
+    setLeaveEncashmentWageBase(nextPrefs.leaveEncashmentWageBase ?? 'gross');
+    setLeaveDivisor(
+      nextPrefs.leaveDivisor ??
+        getDefaultEarnedLeaveDivisor(
+          leavePolicy.worker_age_category,
+          separationDate,
+          leavePolicy.establishment_type
+        )
+    );
+    setLeaveMaxCap(nextCap.capDays);
+    setLeaveMaxCapIsExplicit(nextCap.isExplicitUiOverride);
+    setLeaveMaxCapSource(nextCap.source);
+    prefsHydratedUserRef.current = user?.id;
+  }, [leavePolicy, separationDate, user?.id]);
+
+  // Keep Final Settlement cap synced with policy hydration unless user explicitly overrode it in UI
+  useEffect(() => {
+    if (leaveMaxCapIsExplicit) {
+      setLeaveMaxCapSource(
+        leaveMaxCap === policyCapResolution.statutoryCap && policyCapResolution.statutoryCap !== null
+          ? 'statutory'
+          : leaveMaxCap === null && policyCapResolution.statutoryCap === null
+            ? 'undefined'
+            : 'custom'
+      );
+      return;
+    }
+    setLeaveMaxCap(policyCapResolution.capDays);
+    setLeaveMaxCapSource(policyCapResolution.source);
+  }, [
+    leaveMaxCap,
+    leaveMaxCapIsExplicit,
+    policyCapResolution.capDays,
+    policyCapResolution.source,
+    policyCapResolution.statutoryCap,
+  ]);
+
+  // Persist user's policy & employment category choices per account (sessionStorage in Demo Mode)
+  useEffect(() => {
+    if (prefsHydratedUserRef.current !== user?.id) return;
     try {
       if (typeof window === 'undefined') return;
       const payload: PersistedSettlementPrefs = {
@@ -366,7 +385,12 @@ export const FinalSettlementPage: React.FC = () => {
         noticePayWageBase,
         leaveEncashmentWageBase,
         leaveDivisor,
-        leaveMaxCap,
+        ...(leaveMaxCapIsExplicit
+          ? {
+              leaveMaxCap: leaveMaxCap === null ? 'uncapped' : leaveMaxCap,
+              leaveMaxCapIsExplicit: true,
+            }
+          : {}),
       };
       getSettlementPrefsStorage(user?.id)?.setItem(
         getSettlementPrefsKey(user?.id),
@@ -380,6 +404,7 @@ export const FinalSettlementPage: React.FC = () => {
     leaveDivisor,
     leaveEncashmentWageBase,
     leaveMaxCap,
+    leaveMaxCapIsExplicit,
     noticePayWageBase,
     user?.id,
     workerCategory,
@@ -564,7 +589,7 @@ export const FinalSettlementPage: React.FC = () => {
     nextWorked: string,
     nextTaken: string,
     nextDivisor: EarnedLeaveDivisor,
-    nextCap: EarnedLeaveMaxCap = leaveMaxCap
+    nextCap: number | null = leaveMaxCap
   ) => {
     const defaultPolicyDiv = getDefaultEarnedLeaveDivisor(
       leavePolicy.worker_age_category,
@@ -629,6 +654,14 @@ export const FinalSettlementPage: React.FC = () => {
     [reason, workerCategory]
   );
 
+  const numericPendingOt = Math.max(0, Number(pendingOtInput) || 0);
+  const activePendingOtAmountOverride =
+    !hasManualDuesEditRef.current &&
+    appReconciliation.unpaid.hasHistoricalOtSnapshot &&
+    numericPendingOt === appReconciliation.unpaid.pendingOtHours
+      ? appReconciliation.unpaid.pendingOtPurePay
+      : null;
+
   const result = useMemo(
     () =>
       calculateFinalSettlement({
@@ -647,7 +680,8 @@ export const FinalSettlementPage: React.FC = () => {
         gratuityPolicy,
         unavailedEarnedLeaveDays: Math.max(0, Number(earnedLeaveDaysInput) || 0),
         pendingWorkedDays: Math.max(0, Number(pendingDaysInput) || 0),
-        pendingOtHours: Math.max(0, Number(pendingOtInput) || 0),
+        pendingOtHours: numericPendingOt,
+        pendingOtAmountOverride: activePendingOtAmountOverride,
         pendingAllowances: Math.max(0, Number(pendingBonusInput) || 0),
         festivalBonusDue: Math.max(0, Number(festivalBonusInput) || 0),
         providentFundDue: Math.max(0, Number(providentFundInput) || 0),
@@ -655,6 +689,7 @@ export const FinalSettlementPage: React.FC = () => {
         otherDeduction: Math.max(0, Number(otherDeductionInput) || 0),
       }),
     [
+      activePendingOtAmountOverride,
       advanceInput,
       earnedLeaveDaysInput,
       effectiveOtRate,
@@ -668,10 +703,10 @@ export const FinalSettlementPage: React.FC = () => {
       numericBasic,
       numericDearness,
       numericGross,
+      numericPendingOt,
       otherDeductionInput,
       pendingBonusInput,
       pendingDaysInput,
-      pendingOtInput,
       providentFundInput,
       reason,
       separationDate,
@@ -700,9 +735,12 @@ export const FinalSettlementPage: React.FC = () => {
         noticePayWageBase,
         leaveEncashmentWageBase,
         gratuityPolicy,
+        leaveDivisor,
+        leaveMaxCap,
         earnedLeaveDaysInput,
         pendingDaysInput,
         pendingOtInput,
+        activePendingOtAmountOverride,
         pendingBonusInput,
         festivalBonusInput,
         providentFundInput,
@@ -710,13 +748,16 @@ export const FinalSettlementPage: React.FC = () => {
         otherDeductionInput,
       ]),
     [
+      activePendingOtAmountOverride,
       advanceInput,
       earnedLeaveDaysInput,
       effectiveOtRate,
       festivalBonusInput,
       gratuityPolicy,
       joinDate,
+      leaveDivisor,
       leaveEncashmentWageBase,
+      leaveMaxCap,
       noticePayWageBase,
       noticeServedDaysInput,
       noticeServedOrGiven,
@@ -1914,52 +1955,94 @@ export const FinalSettlementPage: React.FC = () => {
                 })()}
               </div>
 
-              {/* Max Carry-Forward Limit (40 / 60 / 80 days based on establishment & age category) */}
+              {/* Max Carry-Forward Limit (Statutory 40/60/80, Custom/Legacy policy, or Uncapped when undefined) */}
               <div className="space-y-1.5">
                 <span className="block text-[10.5px] font-bold text-[var(--text-muted)]">
                   {t('settlement.leaveCapLabel')}
                 </span>
                 {(() => {
-                  const defaultPolicyCap = getDefaultEarnedLeaveCap(
-                    leavePolicy.establishment_type,
-                    leavePolicy.worker_age_category
+                  const numericSet = new Set<number>([40, 60]);
+                  if (policyCapResolution.statutoryCap !== null) {
+                    numericSet.add(policyCapResolution.statutoryCap);
+                  }
+                  if (policyCapResolution.capDays !== null) {
+                    numericSet.add(policyCapResolution.capDays);
+                  }
+                  if (leaveMaxCap !== null) {
+                    numericSet.add(leaveMaxCap);
+                  }
+                  const capOptions: Array<number | null> = Array.from(numericSet).sort(
+                    (a, b) => a - b
                   );
-                  const capOptions = Array.from(
-                    new Set<EarnedLeaveMaxCap>([40, 60, defaultPolicyCap, leaveMaxCap])
-                  ).sort((a, b) => a - b);
+                  if (policyCapResolution.statutoryCap === null || leaveMaxCap === null) {
+                    capOptions.push(null);
+                  }
+                  const gridColsClass =
+                    capOptions.length >= 4
+                      ? 'grid-cols-2 sm:grid-cols-4'
+                      : capOptions.length === 3
+                        ? 'grid-cols-3'
+                        : 'grid-cols-2';
                   return (
-                    <div
-                      className={`grid gap-2 ${
-                        capOptions.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'
-                      }`}
-                    >
-                      {capOptions.map((cap) => {
-                        const selected = leaveMaxCap === cap;
-                        return (
-                          <button
-                            key={cap}
-                            type="button"
-                            onClick={() => {
-                              setLeaveMaxCap(cap);
-                              syncEarnedLeaveFromInputs(
-                                workedDaysForLeaveInput,
-                                takenAnnualLeaveInput,
-                                leaveDivisor,
-                                cap
-                              );
-                            }}
-                            aria-pressed={selected}
-                            className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
-                              selected
-                                ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
-                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {t(`settlement.leaveCap.${cap}`)}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <div className={`grid gap-2 ${gridColsClass}`}>
+                        {capOptions.map((cap) => {
+                          const selected = leaveMaxCap === cap;
+                          const label =
+                            cap === null
+                              ? t('settlement.leaveCap.uncapped')
+                              : cap === 40 || cap === 60 || cap === 80
+                                ? t(`settlement.leaveCap.${cap}`)
+                                : t('settlement.leaveCap.custom', {
+                                    cap: formatNumberLocalized(cap, language),
+                                  });
+                          return (
+                            <button
+                              key={cap === null ? 'uncapped' : String(cap)}
+                              type="button"
+                              onClick={() => {
+                                setLeaveMaxCap(cap);
+                                setLeaveMaxCapIsExplicit(true);
+                                setLeaveMaxCapSource(
+                                  cap === policyCapResolution.statutoryCap && cap !== null
+                                    ? 'statutory'
+                                    : cap === null && policyCapResolution.statutoryCap === null
+                                      ? 'undefined'
+                                      : 'custom'
+                                );
+                                syncEarnedLeaveFromInputs(
+                                  workedDaysForLeaveInput,
+                                  takenAnnualLeaveInput,
+                                  leaveDivisor,
+                                  cap
+                                );
+                              }}
+                              aria-pressed={selected}
+                              className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
+                                selected
+                                  ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[10.5px] font-semibold text-[var(--text-muted)] leading-snug">
+                        {leaveMaxCapSource === 'undefined' || leaveMaxCap === null
+                          ? t('settlement.leaveCapSourceUndefined')
+                          : leaveMaxCapSource === 'custom'
+                            ? t('settlement.leaveCapSourceCustom', {
+                                cap: formatNumberLocalized(leaveMaxCap, language),
+                              })
+                            : leaveMaxCapSource === 'legacy'
+                              ? t('settlement.leaveCapSourceLegacy', {
+                                  cap: formatNumberLocalized(leaveMaxCap, language),
+                                })
+                              : t('settlement.leaveCapSourceStatutory')}
+                      </p>
+                    </>
                   );
                 })()}
               </div>
@@ -2027,8 +2110,34 @@ export const FinalSettlementPage: React.FC = () => {
                   ? ` · ${t('settlement.earnedLeaveCapNote', {
                       cap: formatNumberLocalized(earnedLeavePreview.maxCapDays, language),
                     })}`
-                  : ''}
+                  : earnedLeavePreview.maxCapDays === null
+                    ? ` · ${t('settlement.earnedLeaveUncappedNote')}`
+                    : ''}
               </p>
+
+              <p className="text-[10.5px] font-semibold text-[var(--text-muted)] leading-snug">
+                {autoSyncLeaveFromTenure
+                  ? t('settlement.earnedLeaveSourceAutoNote')
+                  : t('settlement.earnedLeaveManualOverrideNote', {
+                      auto: formatNumberLocalized(earnedLeavePreview.remainingDays, language, 1),
+                    })}
+              </p>
+
+              {appReconciliation.earnedLeave.refusedLeaveDays > 0 && (
+                <p className="text-[11px] font-semibold text-accent-neon leading-relaxed">
+                  {t('settlement.earnedLeaveRefusedProtectedNote', {
+                    days: formatNumberLocalized(appReconciliation.earnedLeave.refusedLeaveDays, language, 1),
+                  })}
+                </p>
+              )}
+
+              {appReconciliation.earnedLeave.pendingAnnualLeaveDays > 0 && (
+                <p className="text-[11px] font-semibold text-[var(--text-secondary)] leading-relaxed">
+                  {t('settlement.earnedLeavePendingExcludedNote', {
+                    days: formatNumberLocalized(appReconciliation.earnedLeave.pendingAnnualLeaveDays, language, 1),
+                  })}
+                </p>
+              )}
 
               {result.isValidRange && result.tenure.years < 1 && (
                 <p className="text-[11px] font-semibold text-[#C85A00] dark:text-[#FFB36B] leading-relaxed pt-1 border-t border-[var(--border-subtle)]">
@@ -2036,7 +2145,7 @@ export const FinalSettlementPage: React.FC = () => {
                 </p>
               )}
 
-              {(Number(earnedLeaveDaysInput) || 0) > leaveMaxCap && (
+              {leaveMaxCap !== null && (Number(earnedLeaveDaysInput) || 0) > leaveMaxCap && (
                 <p className="text-[11px] font-semibold text-[var(--text-secondary)] leading-relaxed pt-1 border-t border-[var(--border-subtle)]">
                   {t('settlement.earnedLeaveRefusedOverrideNote', {
                     cap: formatNumberLocalized(leaveMaxCap, language),
@@ -2057,7 +2166,6 @@ export const FinalSettlementPage: React.FC = () => {
                   id="settlement-earned-leave"
                   type="number"
                   min="0"
-                  max="120"
                   step="0.5"
                   value={earnedLeaveDaysInput}
                   onChange={(e) => {

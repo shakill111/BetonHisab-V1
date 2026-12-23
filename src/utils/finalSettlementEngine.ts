@@ -4,6 +4,7 @@ import type {
   HolidayEvent,
   LanguagePref,
   LeaveBalanceAdjustment,
+  LeavePolicySettings,
   LeaveRequest,
   OvertimeRecord,
   PaySlip,
@@ -43,10 +44,14 @@ import {
 import {
   ACTIVE_LEAVE_STATUSES,
   DEFAULT_WEEKLY_OFF_DAY,
+  addLeaveDayOccupancy,
   calculateSegmentedEarnedLeaveAccrual,
   collectEligibleWorkedDatesForEarnedLeave,
+  countIncrementalOccupancyWeight,
+  createLeaveDayOccupancyMap,
+  expandLeaveDates,
   getDefaultAccrualDivisorForEstablishment,
-  getDefaultEarnedLeaveCapForEstablishment,
+  getLeaveDayOccupancyWeight,
   getStatutoryEarnedLeaveCapOrNull,
   isConfiguredWeeklyOffDate,
   isStatutoryEarnedLeaveCapDefined,
@@ -94,14 +99,225 @@ export function getDefaultEarnedLeaveDivisor(
   return 18;
 }
 
+/**
+ * Returns the statutory ordinary Earned Leave cap under BLA Sec. 117(5)/(6) via
+ * `getStatutoryEarnedLeaveCapOrNull()`, or `null` when no statutory cap is established
+ * (adult newspaper/custom, adolescent road transport/newspaper/custom).
+ * NEVER invents a 40-day fallback for undefined-cap combinations.
+ */
 export function getDefaultEarnedLeaveCap(
   establishmentType: EstablishmentType = 'factory',
   ageCategory: WorkerAgeCategory = 'adult'
-): EarnedLeaveMaxCap {
-  const cap = getDefaultEarnedLeaveCapForEstablishment(establishmentType, ageCategory);
+): EarnedLeaveMaxCap | null {
+  const cap = getStatutoryEarnedLeaveCapOrNull(establishmentType, ageCategory);
   if (cap === 80) return 80;
   if (cap === 60) return 60;
-  return FACTORY_EARNED_LEAVE_CAP_DAYS;
+  if (cap === 40) return FACTORY_EARNED_LEAVE_CAP_DAYS;
+  return null;
+}
+
+export type SettlementCapSource = 'statutory' | 'custom' | 'legacy' | 'undefined';
+
+export interface ResolvedSettlementEarnedLeaveCap {
+  capDays: number | null;
+  source: SettlementCapSource;
+  statutoryCap: number | null;
+}
+
+/**
+ * Resolves the Final Settlement ordinary Earned Leave cap from `LeavePolicySettings`
+ * using `getStatutoryEarnedLeaveCapOrNull()` as the sole authority for statutory caps,
+ * while strictly preserving tri-state `earned_leave_max_cap_is_custom` (`true`, `false`,
+ * `null`, `undefined`).
+ */
+export function resolveSettlementEarnedLeaveCapFromPolicy(
+  policy?: Partial<
+    Pick<
+      LeavePolicySettings,
+      'establishment_type' | 'worker_age_category' | 'earned_leave_max_cap' | 'earned_leave_max_cap_is_custom'
+    >
+  > | null
+): ResolvedSettlementEarnedLeaveCap {
+  const est: EstablishmentType = policy?.establishment_type ?? 'factory';
+  const age: WorkerAgeCategory =
+    policy?.worker_age_category === 'adolescent' ? 'adolescent' : 'adult';
+  const statutoryCap = getStatutoryEarnedLeaveCapOrNull(est, age);
+  const rawStored = policy?.earned_leave_max_cap;
+  const hasValidStored =
+    typeof rawStored === 'number' && Number.isFinite(rawStored) && rawStored > 0;
+  const cleanStored = hasValidStored ? Math.round(rawStored) : null;
+  const flag = policy?.earned_leave_max_cap_is_custom;
+
+  if (flag === true && cleanStored !== null) {
+    return { capDays: cleanStored, source: 'custom', statutoryCap };
+  }
+  if (flag === false) {
+    return {
+      capDays: statutoryCap,
+      source: statutoryCap !== null ? 'statutory' : 'undefined',
+      statutoryCap,
+    };
+  }
+  // Legacy / unknown provenance (`null` or `undefined`): preserve stored value without overwriting
+  if (cleanStored !== null) {
+    return { capDays: cleanStored, source: 'legacy', statutoryCap };
+  }
+  return {
+    capDays: statutoryCap,
+    source: statutoryCap !== null ? 'statutory' : 'undefined',
+    statutoryCap,
+  };
+}
+
+export interface PersistedSettlementPrefs {
+  workerCategory?: WorkerCategory;
+  gratuityPolicy?: GratuityPolicy;
+  noticePayWageBase?: SettlementWageBase;
+  leaveEncashmentWageBase?: SettlementWageBase;
+  leaveDivisor?: EarnedLeaveDivisor;
+  /** Positive integer cap (40, 60, 80, or custom) or 'uncapped' (explicit null). */
+  leaveMaxCap?: number | 'uncapped';
+  /** True only when user explicitly selected a cap/uncapped option in Final Settlement UI. */
+  leaveMaxCapIsExplicit?: boolean;
+}
+
+/**
+ * Safely parses stored Final Settlement preferences while keeping backward compatibility
+ * with older `{ leaveMaxCap: 40 | 60 | 80 }` records (without forcing an undefined-cap
+ * policy back onto a legacy auto-saved 40-day fallback).
+ */
+export function parsePersistedSettlementPrefs(raw: unknown): PersistedSettlementPrefs {
+  if (!raw || typeof raw !== 'object') return {};
+  const parsed = raw as Record<string, unknown>;
+  const prefs: PersistedSettlementPrefs = {};
+
+  if (
+    parsed.workerCategory === 'permanent_monthly' ||
+    parsed.workerCategory === 'permanent_other' ||
+    parsed.workerCategory === 'temporary_monthly' ||
+    parsed.workerCategory === 'temporary_other'
+  ) {
+    prefs.workerCategory = parsed.workerCategory;
+  } else if (parsed.workerCategory === 'temporary') {
+    prefs.workerCategory = 'temporary_monthly';
+  }
+
+  if (
+    parsed.gratuityPolicy === 'statutory' ||
+    parsed.gratuityPolicy === 'gratuity_auto' ||
+    parsed.gratuityPolicy === 'gratuity_30' ||
+    parsed.gratuityPolicy === 'gratuity_45'
+  ) {
+    prefs.gratuityPolicy = parsed.gratuityPolicy;
+  }
+
+  if (parsed.noticePayWageBase === 'basic_da' || parsed.noticePayWageBase === 'gross') {
+    prefs.noticePayWageBase = parsed.noticePayWageBase;
+  }
+
+  if (
+    parsed.leaveEncashmentWageBase === 'basic_da' ||
+    parsed.leaveEncashmentWageBase === 'gross'
+  ) {
+    prefs.leaveEncashmentWageBase = parsed.leaveEncashmentWageBase;
+  }
+
+  if (parsed.leaveDivisor === 14 || parsed.leaveDivisor === 15 || parsed.leaveDivisor === 18) {
+    prefs.leaveDivisor = parsed.leaveDivisor;
+  }
+
+  if (parsed.leaveMaxCap === 'uncapped' || parsed.leaveMaxCap === null) {
+    prefs.leaveMaxCap = 'uncapped';
+    prefs.leaveMaxCapIsExplicit = parsed.leaveMaxCapIsExplicit !== false;
+  } else if (
+    typeof parsed.leaveMaxCap === 'number' &&
+    Number.isFinite(parsed.leaveMaxCap) &&
+    parsed.leaveMaxCap > 0 &&
+    parsed.leaveMaxCap <= 366
+  ) {
+    prefs.leaveMaxCap = Math.round(parsed.leaveMaxCap);
+    if (typeof parsed.leaveMaxCapIsExplicit === 'boolean') {
+      prefs.leaveMaxCapIsExplicit = parsed.leaveMaxCapIsExplicit;
+    }
+  }
+
+  return prefs;
+}
+
+/**
+ * Resolves the effective Final Settlement cap combining persisted UI preference
+ * and authoritative `LeavePolicySettings`:
+ * - Explicit user selection in Final Settlement (`leaveMaxCapIsExplicit === true`) wins.
+ * - Legacy stored `40` without `leaveMaxCapIsExplicit` is NOT treated as an override when
+ *   the policy's statutory cap is undefined (prevents old auto-written `40` fallback from persisting).
+ * - Otherwise defers to `resolveSettlementEarnedLeaveCapFromPolicy(policy)`.
+ */
+export function resolveInitialSettlementLeaveCap(
+  prefs: PersistedSettlementPrefs,
+  policy?: Partial<
+    Pick<
+      LeavePolicySettings,
+      'establishment_type' | 'worker_age_category' | 'earned_leave_max_cap' | 'earned_leave_max_cap_is_custom'
+    >
+  > | null
+): ResolvedSettlementEarnedLeaveCap & { isExplicitUiOverride: boolean } {
+  const fromPolicy = resolveSettlementEarnedLeaveCapFromPolicy(policy);
+
+  if (prefs.leaveMaxCap !== undefined) {
+    if (prefs.leaveMaxCap === 'uncapped') {
+      if (prefs.leaveMaxCapIsExplicit === true) {
+        return {
+          capDays: null,
+          source: fromPolicy.statutoryCap === null ? 'undefined' : 'custom',
+          statutoryCap: fromPolicy.statutoryCap,
+          isExplicitUiOverride: true,
+        };
+      }
+      return {
+        ...fromPolicy,
+        isExplicitUiOverride: false,
+      };
+    }
+
+    if (prefs.leaveMaxCapIsExplicit === true) {
+      return {
+        capDays: prefs.leaveMaxCap,
+        source: prefs.leaveMaxCap === fromPolicy.statutoryCap ? 'statutory' : 'custom',
+        statutoryCap: fromPolicy.statutoryCap,
+        isExplicitUiOverride: true,
+      };
+    }
+
+    // Legacy preference record without `leaveMaxCapIsExplicit`:
+    // Do NOT allow an old auto-saved 40-day fallback to override an undefined-cap policy.
+    if (prefs.leaveMaxCapIsExplicit === undefined) {
+      if (fromPolicy.statutoryCap === null && prefs.leaveMaxCap === FACTORY_EARNED_LEAVE_CAP_DAYS) {
+        return {
+          ...fromPolicy,
+          isExplicitUiOverride: false,
+        };
+      }
+      if (fromPolicy.source === 'custom' || fromPolicy.source === 'legacy') {
+        return {
+          ...fromPolicy,
+          isExplicitUiOverride: false,
+        };
+      }
+      if (prefs.leaveMaxCap !== fromPolicy.statutoryCap) {
+        return {
+          capDays: prefs.leaveMaxCap,
+          source: 'custom',
+          statutoryCap: fromPolicy.statutoryCap,
+          isExplicitUiOverride: true,
+        };
+      }
+    }
+  }
+
+  return {
+    ...fromPolicy,
+    isExplicitUiOverride: false,
+  };
 }
 
 export interface EarnedLeaveCalcParams {
@@ -234,6 +450,8 @@ export interface FinalSettlementInput {
   unavailedEarnedLeaveDays: number;
   pendingWorkedDays: number;
   pendingOtHours: number;
+  /** Optional historical OT pure pay override (preserving Phase 4 rate snapshots). */
+  pendingOtAmountOverride?: number | null;
   pendingAllowances?: number;
   festivalBonusDue?: number;
   providentFundDue?: number;
@@ -459,7 +677,12 @@ export function calculateFinalSettlement(input: FinalSettlementInput): FinalSett
   const leaveDailyRate = leaveEncashmentWageBase === 'basic_da' ? dailyBasic : dailyGross;
   const leaveEncashmentAmount = roundCurrency(leaveDailyRate * safeLeaveDays);
   const pendingWagesAmount = roundCurrency(dailyGross * safeWorkedDays);
-  const pendingOtAmount = roundCurrency(safeOtHours * safeOtRate);
+  const pendingOtAmount =
+    typeof input.pendingOtAmountOverride === 'number' &&
+    Number.isFinite(input.pendingOtAmountOverride) &&
+    input.pendingOtAmountOverride >= 0
+      ? roundCurrency(input.pendingOtAmountOverride)
+      : roundCurrency(safeOtHours * safeOtRate);
 
   const totalEarnings = roundCurrency(
     serviceBenefitAmount +
@@ -532,6 +755,7 @@ export interface UnpaidMonthReconciliation {
   absentDays: number;
   payableDays: number;
   otHours: number;
+  pureOtPay: number;
   snackNightPay: number;
   holidayDutyBonus: number;
   attendanceBonus: number;
@@ -560,6 +784,7 @@ export interface AppSettlementReconciliation {
     appLoggedWorkedDays: number;
     hybridWorkedDays: number;
     approvedAnnualLeaveTakenDays: number;
+    pendingAnnualLeaveDays: number;
     refusedLeaveDays: number;
     firstLoggedDate: string | null;
     segmentedAccrual: SegmentedEarnedLeaveAccrual | null;
@@ -572,6 +797,8 @@ export interface AppSettlementReconciliation {
     pendingWorkedDays: number;
     pendingPaidFridaysIncluded: number;
     pendingOtHours: number;
+    pendingOtPurePay: number;
+    hasHistoricalOtSnapshot: boolean;
     pendingAllowances: number;
     pendingFestivalBonus: number;
     pendingAdvanceDeduction: number;
@@ -612,36 +839,55 @@ function shiftIsoDateByDays(isoDate: string, deltaDays: number): string | null {
   ).padStart(2, '0')}`;
 }
 
+function buildLeaveOccupancyInRange(
+  leaves: LeaveRequest[],
+  matchesOwner: (recordUserId: string | null | undefined) => boolean,
+  rangeStart: string,
+  rangeEnd: string,
+  options?: {
+    filterType?: LeaveRequest['leave_type'];
+    excludeUnpaid?: boolean;
+    statusMode?: 'active' | 'pending';
+  }
+) {
+  const occupancy = createLeaveDayOccupancyMap();
+  const statusMode = options?.statusMode ?? 'active';
+  for (const lv of leaves) {
+    if (!matchesOwner(lv.user_id)) continue;
+    if (statusMode === 'pending') {
+      if (lv.status !== 'pending') continue;
+    } else if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) {
+      continue;
+    }
+    if (options?.filterType && lv.leave_type !== options.filterType) continue;
+    if (options?.excludeUnpaid && lv.leave_type === 'unpaid') continue;
+    const dates = expandLeaveDates(lv);
+    if (dates.length === 0 || dates.length > 366) continue;
+    const isSingleDay = dates.length === 1;
+    for (const iso of dates) {
+      if (compareIsoDates(iso, rangeStart) >= 0 && compareIsoDates(iso, rangeEnd) <= 0) {
+        addLeaveDayOccupancy(occupancy, iso, lv.day_portion, isSingleDay);
+      }
+    }
+  }
+  return occupancy;
+}
+
 function enumerateActiveLeaveWeightsInRange(
   leaves: LeaveRequest[],
-  userId: string,
+  matchesOwner: (recordUserId: string | null | undefined) => boolean,
   rangeStart: string,
   rangeEnd: string,
   options?: { filterType?: LeaveRequest['leave_type']; excludeUnpaid?: boolean }
 ): Map<string, number> {
+  const occupancy = buildLeaveOccupancyInRange(leaves, matchesOwner, rangeStart, rangeEnd, {
+    ...options,
+    statusMode: 'active',
+  });
   const weights = new Map<string, number>();
-  for (const lv of leaves) {
-    if (!belongsToOwner(lv.user_id, userId || undefined)) continue;
-    if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
-    if (options?.filterType && lv.leave_type !== options.filterType) continue;
-    if (options?.excludeUnpaid && lv.leave_type === 'unpaid') continue;
-    const count = countInclusiveDays(lv.start_date, lv.end_date);
-    if (count <= 0 || count > 366) continue;
-    const parts = parseIsoDateParts(lv.start_date);
-    if (!parts) continue;
-    const isHalfDay =
-      count === 1 && (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
-    const weight = isHalfDay ? 0.5 : 1;
-    for (let i = 0; i < count; i++) {
-      const dt = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + i));
-      const iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
-        dt.getUTCDate()
-      ).padStart(2, '0')}`;
-      if (compareIsoDates(iso, rangeStart) >= 0 && compareIsoDates(iso, rangeEnd) <= 0) {
-        const prev = weights.get(iso) ?? 0;
-        weights.set(iso, Math.min(1, roundCurrency(prev + weight)));
-      }
-    }
+  for (const [iso, occ] of occupancy.entries()) {
+    const w = getLeaveDayOccupancyWeight(occ);
+    if (w > 0) weights.set(iso, w);
   }
   return weights;
 }
@@ -707,21 +953,26 @@ export function reconcileAppDataForSettlement(params: {
   const hourlyOtRate = calculateHourlyOtRate(basicWage, profile.custom_ot_rate, dearnessAllowance);
 
   const inRange = (isoDate: string): boolean => {
-    if (!parseIsoDateParts(isoDate)) return false;
-    if (!isValidRange) return true;
+    if (!isValidRange || !parseIsoDateParts(isoDate)) return false;
     return compareIsoDates(isoDate, joinDate) >= 0 && compareIsoDates(isoDate, separationDate) <= 0;
   };
 
-  const ownerUserId = userId || undefined;
+  const hasValidOwnerId = typeof userId === 'string' && userId.trim().length > 0;
+  const ownerUserId = hasValidOwnerId ? userId.trim() : undefined;
+  const matchesOwner = (recordUserId: string | null | undefined): boolean => {
+    if (params.userId !== undefined && !hasValidOwnerId) return false;
+    return belongsToOwner(recordUserId, ownerUserId);
+  };
+
   const userAtt = dedupeAttendanceByDate(
-    attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId) && inRange(a.date)),
+    attendance.filter((a) => matchesOwner(a.user_id) && inRange(a.date)),
     { ownerUserId }
   );
   const userOt = dedupeOvertimeRecords(
-    overtime.filter((o) => belongsToOwner(o.user_id, ownerUserId) && inRange(o.date)),
+    overtime.filter((o) => matchesOwner(o.user_id) && inRange(o.date)),
     { ownerUserId }
   );
-  const userSlips = paySlips.filter((s) => belongsToOwner(s.user_id, ownerUserId));
+  const userSlips = paySlips.filter((s) => matchesOwner(s.user_id));
 
   const attByMonth = new Map<string, AttendanceRecord[]>();
   const attDatesByMonth = new Set<string>();
@@ -749,10 +1000,13 @@ export function reconcileAppDataForSettlement(params: {
   const sepYm = separationDate.slice(0, 7);
 
   for (const s of userSlips) {
-    if (isValidRange && (s.month_year < joinYm || s.month_year > sepYm)) continue;
-    slipByMonth.set(s.month_year, s);
-    if (s.locked !== false) {
+    if (!isValidRange || s.month_year < joinYm || s.month_year > sepYm) continue;
+    const isLocked = s.locked !== false;
+    if (isLocked) {
       lockedMonths.add(s.month_year);
+      slipByMonth.set(s.month_year, s);
+    } else if (!lockedMonths.has(s.month_year)) {
+      slipByMonth.set(s.month_year, s);
     }
   }
 
@@ -834,14 +1088,27 @@ export function reconcileAppDataForSettlement(params: {
     : 0;
   const appLoggedWorkedDays = workingDateSet.size + extraSlipPresentDays;
 
-  const annualLeaveWeights = isValidRange
-    ? enumerateActiveLeaveWeightsInRange(leaves, userId, joinDate, separationDate, {
+  const annualActiveOcc = isValidRange
+    ? buildLeaveOccupancyInRange(leaves, matchesOwner, joinDate, separationDate, {
         filterType: 'annual',
+        statusMode: 'active',
       })
-    : new Map<string, number>();
+    : createLeaveDayOccupancyMap();
+  const annualPendingOcc = isValidRange
+    ? buildLeaveOccupancyInRange(leaves, matchesOwner, joinDate, separationDate, {
+        filterType: 'annual',
+        statusMode: 'pending',
+      })
+    : createLeaveDayOccupancyMap();
+
   let approvedAnnualLeaveTakenDays = 0;
-  for (const w of annualLeaveWeights.values()) approvedAnnualLeaveTakenDays += w;
+  for (const occ of annualActiveOcc.values()) {
+    approvedAnnualLeaveTakenDays += getLeaveDayOccupancyWeight(occ);
+  }
   approvedAnnualLeaveTakenDays = roundCurrency(approvedAnnualLeaveTakenDays);
+  const pendingAnnualLeaveDays = roundCurrency(
+    countIncrementalOccupancyWeight(annualPendingOcc, annualActiveOcc)
+  );
 
   const candidateFirstDates: string[] = [];
   for (const a of userAtt) candidateFirstDates.push(a.date);
@@ -850,26 +1117,32 @@ export function reconcileAppDataForSettlement(params: {
   candidateFirstDates.sort(compareIsoDates);
   const firstLoggedDate = candidateFirstDates[0] ?? null;
 
+  const joinParts = parseIsoDateParts(joinDate);
+  const sepParts = parseIsoDateParts(separationDate);
   let refusedLeaveDays = 0;
-  for (const adj of leaveAdjustments) {
-    if (!belongsToOwner(adj.user_id, ownerUserId)) continue;
-    if (adj.leave_type !== 'annual' || adj.adjustment_type !== 'refused_leave_adjustment') continue;
-    if (adj.days > 0) refusedLeaveDays += adj.days;
+  if (isValidRange && joinParts && sepParts) {
+    for (const adj of leaveAdjustments) {
+      if (!matchesOwner(adj.user_id)) continue;
+      if (adj.leave_type !== 'annual' || adj.adjustment_type !== 'refused_leave_adjustment') continue;
+      if (adj.leave_year < joinParts.year || adj.leave_year > sepParts.year) continue;
+      if (adj.days > 0) refusedLeaveDays += adj.days;
+    }
   }
   refusedLeaveDays = roundCurrency(refusedLeaveDays);
 
-  const eligibleWorkedDates = isValidRange
-    ? collectEligibleWorkedDatesForEarnedLeave({
-        attendance: userAtt,
-        overtime: userOt,
-        leaves,
-        holidayEvents,
-        joinDate,
-        asOfDate: separationDate,
-        weeklyOffDay,
-        ownerUserId,
-      })
-    : [];
+  const eligibleWorkedDates =
+    isValidRange && (params.userId === undefined || hasValidOwnerId)
+      ? collectEligibleWorkedDatesForEarnedLeave({
+          attendance: userAtt,
+          overtime: userOt,
+          leaves,
+          holidayEvents,
+          joinDate,
+          asOfDate: separationDate,
+          weeklyOffDay,
+          ownerUserId,
+        })
+      : [];
   const segmentedAccrual =
     eligibleWorkedDates.length > 0
       ? calculateSegmentedEarnedLeaveAccrual({
@@ -898,12 +1171,12 @@ export function reconcileAppDataForSettlement(params: {
   // 3. Reconcile unpaid months inside [joinDate .. separationDate] (skipping locked PaySlips)
   // Exclude Unpaid Leave (LWP) from paidApprovedLeaveDays!
   const paidActiveLeaveWeights = isValidRange
-    ? enumerateActiveLeaveWeightsInRange(leaves, userId, joinDate, separationDate, {
+    ? enumerateActiveLeaveWeightsInRange(leaves, matchesOwner, joinDate, separationDate, {
         excludeUnpaid: true,
       })
     : new Map<string, number>();
   const allActiveLeaveWeights = isValidRange
-    ? enumerateActiveLeaveWeightsInRange(leaves, userId, joinDate, separationDate)
+    ? enumerateActiveLeaveWeightsInRange(leaves, matchesOwner, joinDate, separationDate)
     : new Map<string, number>();
 
   const monthsInTenure = isValidRange ? isoMonthListBetween(joinDate, separationDate) : [];
@@ -986,8 +1259,10 @@ export function reconcileAppDataForSettlement(params: {
       payableDays = Math.min(30, Math.max(0, slip.present_days ?? 0));
     }
 
-    // Overtime hours + snack/night bills (suppress absent days & enforce cumulative daily payable cap)
+    // Overtime hours + historical pure OT pay + snack/night bills
+    // (suppress absent days & enforce cumulative daily payable cap)
     let mOtHours = 0;
+    let mPureOtPay = 0;
     let mSnackNightPay = 0;
     if (mOt.length > 0) {
       const monthUsedPayableByDate = new Map<string, number>();
@@ -1014,10 +1289,12 @@ export function reconcileAppDataForSettlement(params: {
           nightRate,
         });
         mOtHours += resolvedOt.hours;
+        mPureOtPay += resolvedOt.pureOtPay;
         mSnackNightPay += resolvedOt.rowAllowances;
       }
     } else if (slip && slip.locked === false) {
       mOtHours = Math.max(0, slip.ot_hours ?? 0);
+      mPureOtPay = Math.max(0, slip.ot_amount ?? 0);
       mSnackNightPay = Math.max(0, slip.allowances ?? 0);
     }
 
@@ -1073,6 +1350,7 @@ export function reconcileAppDataForSettlement(params: {
       absentDays,
       payableDays: roundCurrency(payableDays),
       otHours: roundCurrency(mOtHours),
+      pureOtPay: roundCurrency(mPureOtPay),
       snackNightPay: roundCurrency(mSnackNightPay),
       holidayDutyBonus,
       attendanceBonus: roundCurrency(attendanceBonus),
@@ -1089,6 +1367,19 @@ export function reconcileAppDataForSettlement(params: {
   );
   const pendingPaidFridaysIncluded = unpaidMonths.reduce((sum, u) => sum + u.paidWeeklyFridays, 0);
   const pendingOtHours = roundCurrency(unpaidMonths.reduce((sum, u) => sum + u.otHours, 0));
+  const pendingOtPurePay = roundCurrency(unpaidMonths.reduce((sum, u) => sum + u.pureOtPay, 0));
+  const hasHistoricalOtSnapshot = unpaidMonths.some((u) => {
+    const mOt = otByMonth.get(u.monthYear) ?? [];
+    if (mOt.length > 0) {
+      return mOt.some(
+        (o) =>
+          (typeof o.hourly_ot_rate === 'number' && o.hourly_ot_rate > 0) ||
+          (typeof o.calculated_amount === 'number' && o.calculated_amount > 0)
+      );
+    }
+    const slip = slipByMonth.get(u.monthYear);
+    return Boolean(slip && slip.locked === false && (slip.ot_amount ?? 0) > 0);
+  });
   const attendanceBonusIncluded = roundCurrency(
     unpaidMonths.reduce((sum, u) => sum + u.attendanceBonus, 0)
   );
@@ -1124,6 +1415,7 @@ export function reconcileAppDataForSettlement(params: {
       appLoggedWorkedDays,
       hybridWorkedDays,
       approvedAnnualLeaveTakenDays,
+      pendingAnnualLeaveDays,
       refusedLeaveDays,
       firstLoggedDate,
       segmentedAccrual,
@@ -1136,6 +1428,8 @@ export function reconcileAppDataForSettlement(params: {
       pendingWorkedDays,
       pendingPaidFridaysIncluded,
       pendingOtHours,
+      pendingOtPurePay,
+      hasHistoricalOtSnapshot,
       pendingAllowances,
       pendingFestivalBonus,
       pendingAdvanceDeduction,
@@ -1255,6 +1549,11 @@ export function formatSettlementShareText(params: {
         : []),
       `----------------------------`,
       `সর্বমোট প্রাপ্য (নিট): ${safeNet}`,
+      ...(result.deductionsExceedEarnings
+        ? [
+            `সতর্কতা: মোট কর্তন মোট পাওনার চেয়ে বেশি (অসমন্বিত নিট হিসাব: ${maskBreak(formatCurrencyBDT(result.rawNetSettlement, 'bn', 0))})।`,
+          ]
+        : []),
       `আইনগত সময়সীমা: চাকরি অবসানে বকেয়া মজুরি ও সকল চূড়ান্ত পাওনা ৩০ কর্মদিবসের মধ্যে পরিশোধ বাধ্যতামূলক (ধারা ৩০ ও ধারা ১২৩(২); নিয়মিত মাসিক মজুরি ৭ কর্মদিবস — ধারা ১২৩(১))।`,
     ];
     return lines.join('\n');
@@ -1308,6 +1607,11 @@ export function formatSettlementShareText(params: {
       : []),
     `----------------------------`,
     `Net Payable Settlement: ${safeNet}`,
+    ...(result.deductionsExceedEarnings
+      ? [
+          `Note: Deductions exceed earnings (raw net balance: ${maskBreak(formatCurrencyBDT(result.rawNetSettlement, 'en', 0))}).`,
+        ]
+      : []),
     `Legal Deadline: All post-separation wages & final settlement dues are payable within 30 working days (Sec. 30 & Sec. 123(2); regular monthly wage cycle is 7 working days under Sec. 123(1)).`,
   ];
   return lines.join('\n');
