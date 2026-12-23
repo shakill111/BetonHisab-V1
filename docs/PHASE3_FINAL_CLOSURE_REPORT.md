@@ -199,3 +199,45 @@ ALTER TABLE public.leave_policy_settings
 
 **`PHASE 3 — NOT COMPLETE`**  
 Application-layer calculation, owner isolation, parity, build, type-check, and regression test checks all pass (**221/221 tests, 0 TS errors, clean Vite build, 1,227/1,227 EN/BN parity**). However, Phase 3 cannot be truthfully declared `COMPLETE` until **D-04** (missing Supabase columns in `public.leave_policy_settings`) is completed in a separate authorized database task and live Supabase/RLS + browser E2E verification are executed.
+
+
+---
+
+## Post-Audit Update — D-04 Schema and Persistence Implementation (2026-12-23)
+
+**Status: database schema applied and verified; application wiring committed to review branch; end-to-end persistence verification remains pending.**
+
+### Database change
+
+Applied the additive migration `phase3_leave_policy_persistence` to the connected BetonHisab V1 Supabase project. The migration adds:
+
+- `worker_age_category text NOT NULL DEFAULT 'adult'` with a CHECK constraint allowing only `adult` or `adolescent`.
+- `earned_leave_divisor_is_custom boolean NULL`.
+- `earned_leave_max_cap_is_custom boolean NULL`.
+
+The two custom flags intentionally remain nullable. A NULL value represents a legacy row whose previous custom/default intent was not recorded; it must not be silently treated as either TRUE or FALSE.
+
+### Verification evidence
+
+- Supabase migration history records `phase3_leave_policy_persistence`.
+- `information_schema.columns` confirms all three columns and their expected types/nullability/default.
+- The worker-age CHECK constraint exists and restricts values to `adult` / `adolescent`.
+- Existing four strict owner-only RLS policies on `leave_policy_settings` remain unchanged.
+- The table contained zero rows at verification time; no existing policy data was rewritten.
+- No user records were inserted, updated, or deleted by this migration.
+
+### Application wiring
+
+A review branch updates `AppContext.updateLeavePolicy()` to upsert all three fields. Existing hydration already reads `select('*')` and passes the row to `normalizeLoadedLeavePolicy()`, so the newly persisted values are available to the existing normalizer without introducing a second hydration path.
+
+Review branch: `phase3-d04-leave-policy-persistence`.
+Pull request: https://github.com/shakill111/BetonHisab-V1/pull/3
+
+### Still pending
+
+- TypeScript, unit tests, and production build against the PR branch have not been independently run in this environment.
+- The PR has not been merged into `main`; the production app therefore does not yet contain this AppContext change.
+- Authenticated save → refresh → sign-in on another device has not yet been tested.
+- Two-user RLS isolation and interactive browser E2E remain pending.
+
+**Phase 3 remains NOT COMPLETE until these checks pass.**
