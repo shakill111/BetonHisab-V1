@@ -633,12 +633,18 @@ export function computeMonthlyPayrollCore(
   let fridayOvertimeHours = 0;
   let generalDutyOtHours = 0;
 
+  const usedPayableHoursByDate = new Map<string, number>();
+
   for (const entry of monthOvertime) {
     const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
-    const cappedHours =
-      typeof maxPayableDailyOtHours === 'number' && Number.isFinite(maxPayableDailyOtHours)
-        ? Math.min(Math.max(0, maxPayableDailyOtHours), rawHours)
-        : rawHours;
+    let cappedHours = rawHours;
+    if (typeof maxPayableDailyOtHours === 'number' && Number.isFinite(maxPayableDailyOtHours)) {
+      const dailyLimit = Math.max(0, maxPayableDailyOtHours);
+      const alreadyUsed = usedPayableHoursByDate.get(entry.date) ?? 0;
+      const remaining = Math.max(0, dailyLimit - alreadyUsed);
+      cappedHours = Math.min(remaining, rawHours);
+      usedPayableHoursByDate.set(entry.date, alreadyUsed + cappedHours);
+    }
 
     recordedOtHours += rawHours;
     payableOtHours += cappedHours;
@@ -829,6 +835,7 @@ export interface MonthlyPayrollSummary {
 
 export function calculateMonthlyPayroll(params: {
   monthYear: string;
+  userId?: string;
   profile: WorkerProfile;
   grade: WageGrade;
   attendance: AttendanceRecord[];
@@ -847,7 +854,7 @@ export function calculateMonthlyPayroll(params: {
   const preset = MONTHLY_PAYROLL_MODES.live_dashboard_estimate;
   const core = computeMonthlyPayrollCore({
     monthYear: params.monthYear,
-    userId: params.profile.id,
+    userId: params.userId ?? params.profile.id,
     profile: params.profile,
     grade: params.grade,
     attendance: params.attendance,

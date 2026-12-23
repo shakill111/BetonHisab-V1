@@ -3,6 +3,7 @@ import type {
   EstablishmentType,
   HolidayEvent,
   LanguagePref,
+  LeaveBalanceAdjustment,
   LeaveRequest,
   OvertimeRecord,
   PaySlip,
@@ -41,10 +42,14 @@ import {
 import {
   ACTIVE_LEAVE_STATUSES,
   DEFAULT_WEEKLY_OFF_DAY,
+  calculateSegmentedEarnedLeaveAccrual,
+  collectEligibleWorkedDatesForEarnedLeave,
   getDefaultAccrualDivisorForEstablishment,
   getDefaultEarnedLeaveCapForEstablishment,
+  getStatutoryEarnedLeaveCapOrNull,
   isConfiguredWeeklyOffDate,
   isStatutoryEarnedLeaveCapDefined,
+  type SegmentedEarnedLeaveAccrual,
 } from './leaveHolidayEngine';
 import { maskCardValue, type HiddenSettlementFields } from './settlementCardExport';
 
@@ -102,11 +107,13 @@ export interface EarnedLeaveCalcParams {
   presentDays: number;
   takenAnnualLeaveDays?: number;
   divisor?: number;
-  maxCapDays?: number;
+  maxCapDays?: number | null;
   establishmentType?: EstablishmentType;
   ageCategory?: WorkerAgeCategory;
   referenceDateIso?: string;
   refusedLeaveDays?: number;
+  grossEarnedDaysOverride?: number;
+  segmentedAccrual?: SegmentedEarnedLeaveAccrual | null;
 }
 
 export interface EarnedLeaveCalcResult {
@@ -117,10 +124,11 @@ export interface EarnedLeaveCalcResult {
   uncappedRemainingDays: number;
   remainingDays: number;
   cappedAtLimit: boolean;
-  maxCapDays: number;
+  maxCapDays: number | null;
   statutoryCapDefined: boolean;
   refusedLeaveProtectedDays: number;
-  effectiveCapWithRefused: number;
+  effectiveCapWithRefused: number | null;
+  segmentedAccrual?: SegmentedEarnedLeaveAccrual | null;
 }
 
 /**
@@ -155,26 +163,33 @@ export function calculateEarnedLeaveFromAttendance(
       ? Math.floor(params.divisor)
       : getDefaultAccrualDivisorForEstablishment(est, ageCategory, params.referenceDateIso);
 
-  const statutoryCapDefined = isStatutoryEarnedLeaveCapDefined(est);
-  const defaultCap = getDefaultEarnedLeaveCapForEstablishment(est, ageCategory);
-  const maxCapDays =
+  const statutoryCapDefined = isStatutoryEarnedLeaveCapDefined(est, ageCategory);
+  const statutoryCapOrNull = getStatutoryEarnedLeaveCapOrNull(est, ageCategory);
+  const maxCapDays: number | null =
     typeof params.maxCapDays === 'number' &&
     Number.isFinite(params.maxCapDays) &&
     params.maxCapDays > 0
       ? params.maxCapDays
-      : defaultCap;
+      : params.maxCapDays === null
+        ? null
+        : statutoryCapOrNull;
 
-  const grossEarnedDays = Math.floor(safePresent / divisor);
+  const grossEarnedDays =
+    typeof params.grossEarnedDaysOverride === 'number' &&
+    Number.isFinite(params.grossEarnedDaysOverride)
+      ? Math.max(0, Math.floor(params.grossEarnedDaysOverride))
+      : Math.floor(safePresent / divisor);
   const ordinaryRaw = roundCurrency(grossEarnedDays - safeTaken);
   const ordinaryPositive = Math.max(0, ordinaryRaw);
   const uncappedRemainingDays = Math.max(0, roundCurrency(ordinaryRaw + safeRefused));
-  const cappedAtLimit = ordinaryRaw >= 0 && ordinaryPositive > maxCapDays;
-  const cappedOrdinary = Math.min(maxCapDays, ordinaryPositive);
+  const cappedAtLimit = maxCapDays !== null && ordinaryRaw >= 0 && ordinaryPositive > maxCapDays;
+  const cappedOrdinary = maxCapDays !== null ? Math.min(maxCapDays, ordinaryPositive) : ordinaryPositive;
   const remainingDays =
     ordinaryRaw >= 0
       ? roundCurrency(cappedOrdinary + safeRefused)
       : Math.max(0, roundCurrency(ordinaryRaw + safeRefused));
-  const effectiveCapWithRefused = roundCurrency(maxCapDays + safeRefused);
+  const effectiveCapWithRefused =
+    maxCapDays !== null ? roundCurrency(maxCapDays + safeRefused) : null;
 
   return {
     presentDays: safePresent,
@@ -188,6 +203,7 @@ export function calculateEarnedLeaveFromAttendance(
     statutoryCapDefined,
     refusedLeaveProtectedDays: safeRefused,
     effectiveCapWithRefused,
+    segmentedAccrual: params.segmentedAccrual ?? null,
   };
 }
 
@@ -342,7 +358,7 @@ export function calculateFinalSettlement(input: FinalSettlementInput): FinalSett
   const safeOtRate = Math.max(0, Number.isFinite(input.hourlyOtRate) ? input.hourlyOtRate : 0);
   const safeLeaveDays = Math.max(
     0,
-    Math.min(120, Number.isFinite(input.unavailedEarnedLeaveDays) ? input.unavailedEarnedLeaveDays : 0)
+    Number.isFinite(input.unavailedEarnedLeaveDays) ? input.unavailedEarnedLeaveDays : 0
   );
   const safeWorkedDays = Math.max(
     0,
@@ -543,7 +559,9 @@ export interface AppSettlementReconciliation {
     appLoggedWorkedDays: number;
     hybridWorkedDays: number;
     approvedAnnualLeaveTakenDays: number;
+    refusedLeaveDays: number;
     firstLoggedDate: string | null;
+    segmentedAccrual: SegmentedEarnedLeaveAccrual | null;
   };
   unpaid: {
     unpaidMonths: UnpaidMonthReconciliation[];
@@ -651,6 +669,10 @@ export function reconcileAppDataForSettlement(params: {
   leaves: LeaveRequest[];
   paySlips: PaySlip[];
   holidayEvents?: HolidayEvent[];
+  leaveAdjustments?: LeaveBalanceAdjustment[];
+  establishmentType?: EstablishmentType;
+  ageCategory?: WorkerAgeCategory;
+  customElDivisor?: number | null;
   weeklyOffDay?: number;
 }): AppSettlementReconciliation {
   const {
@@ -663,6 +685,11 @@ export function reconcileAppDataForSettlement(params: {
     overtime,
     leaves,
     paySlips,
+    holidayEvents = [],
+    leaveAdjustments = [],
+    establishmentType = 'factory',
+    ageCategory = 'adult',
+    customElDivisor = null,
     weeklyOffDay = DEFAULT_WEEKLY_OFF_DAY,
   } = params;
 
@@ -803,6 +830,36 @@ export function reconcileAppDataForSettlement(params: {
   candidateFirstDates.sort(compareIsoDates);
   const firstLoggedDate = candidateFirstDates[0] ?? null;
 
+  let refusedLeaveDays = 0;
+  for (const adj of leaveAdjustments) {
+    if (!belongsToOwner(adj.user_id, ownerUserId)) continue;
+    if (adj.leave_type !== 'annual' || adj.adjustment_type !== 'refused_leave_adjustment') continue;
+    if (adj.days > 0) refusedLeaveDays += adj.days;
+  }
+  refusedLeaveDays = roundCurrency(refusedLeaveDays);
+
+  const eligibleWorkedDates = isValidRange
+    ? collectEligibleWorkedDatesForEarnedLeave({
+        attendance: userAtt,
+        overtime: userOt,
+        leaves,
+        holidayEvents,
+        joinDate,
+        asOfDate: separationDate,
+        weeklyOffDay,
+        ownerUserId,
+      })
+    : [];
+  const segmentedAccrual =
+    eligibleWorkedDates.length > 0
+      ? calculateSegmentedEarnedLeaveAccrual({
+          eligibleWorkedDates,
+          establishmentType,
+          ageCategory,
+          customDivisor: customElDivisor,
+        })
+      : null;
+
   let hybridWorkedDays = tenureEstimatedWorkedDays;
   if (isValidRange && appLoggedWorkedDays > 0 && firstLoggedDate) {
     const firstLogMonthStart = `${firstLoggedDate.slice(0, 7)}-01`;
@@ -841,7 +898,7 @@ export function reconcileAppDataForSettlement(params: {
       continue;
     }
 
-    const mAtt = dedupeAttendanceByDate(attByMonth.get(ym) ?? []);
+    const mAtt = dedupeAttendanceByDate(attByMonth.get(ym) ?? [], { ownerUserId });
     const mOt = otByMonth.get(ym) ?? [];
     const hasActivityOrUnlockedSlip =
       mAtt.length > 0 || mOt.length > 0 || (slip && slip.locked === false);
@@ -1034,7 +1091,9 @@ export function reconcileAppDataForSettlement(params: {
       appLoggedWorkedDays,
       hybridWorkedDays,
       approvedAnnualLeaveTakenDays,
+      refusedLeaveDays,
       firstLoggedDate,
+      segmentedAccrual,
     },
     unpaid: {
       unpaidMonths,

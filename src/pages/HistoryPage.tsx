@@ -42,6 +42,7 @@ import {
   toBengaliDigits,
 } from '../utils/dateHelpers';
 import {
+  belongsToOwner,
   buildAlternativeHolidayLinks,
   buildApprovedLeaveDateSet,
   calculateGeneralDutyOtFromTimeRange,
@@ -120,6 +121,7 @@ const HoldProgressRing: React.FC<{ progress: number; size?: number; className?: 
 export const HistoryPage: React.FC = () => {
   const { t } = useTranslation();
   const {
+    user,
     authLoading,
     language,
     profile,
@@ -130,6 +132,8 @@ export const HistoryPage: React.FC = () => {
     holidayEvents,
     leavePolicy,
   } = useApp();
+
+  const ownerUserId = user?.id ?? profile.id;
 
   const today = getTodayIsoDate();
   const initialMonth = getCurrentMonthYear();
@@ -177,28 +181,46 @@ export const HistoryPage: React.FC = () => {
 
   const days = useMemo(() => getMonthCalendarDays(monthYear), [monthYear]);
 
+  const ownedAttendance = useMemo(
+    () => attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId)),
+    [attendance, ownerUserId]
+  );
+  const ownedOvertime = useMemo(
+    () => overtime.filter((o) => belongsToOwner(o.user_id, ownerUserId)),
+    [overtime, ownerUserId]
+  );
+  const ownedLeaves = useMemo(
+    () => leaves.filter((l) => belongsToOwner(l.user_id, ownerUserId)),
+    [leaves, ownerUserId]
+  );
+  const ownedHolidayEvents = useMemo(
+    () => holidayEvents.filter((h) => belongsToOwner(h.user_id, ownerUserId)),
+    [holidayEvents, ownerUserId]
+  );
+
   const monthRecords = useMemo(() => {
     const attMap = new Map(
-      attendance.filter((a) => a.date.startsWith(monthYear)).map((a) => [a.date, a])
+      ownedAttendance.filter((a) => a.date.startsWith(monthYear)).map((a) => [a.date, a])
     );
     const otMap = new Map(
-      overtime.filter((o) => o.date.startsWith(monthYear)).map((o) => [o.date, o])
+      ownedOvertime.filter((o) => o.date.startsWith(monthYear)).map((o) => [o.date, o])
     );
     return { attMap, otMap };
-  }, [attendance, overtime, monthYear]);
+  }, [ownedAttendance, ownedOvertime, monthYear]);
 
   const payroll = useMemo(() => {
     return calculateMonthlyPayroll({
+      userId: ownerUserId,
       monthYear,
       profile,
       grade: activeGrade,
-      attendance,
-      overtime,
-      leaves,
-      holidayEvents,
+      attendance: ownedAttendance,
+      overtime: ownedOvertime,
+      leaves: ownedLeaves,
+      holidayEvents: ownedHolidayEvents,
       weeklyOffDay: leavePolicy.weekly_off_day,
     });
-  }, [activeGrade, attendance, holidayEvents, leavePolicy.weekly_off_day, leaves, monthYear, overtime, profile]);
+  }, [activeGrade, leavePolicy.weekly_off_day, monthYear, ownedAttendance, ownedHolidayEvents, ownedLeaves, ownedOvertime, ownerUserId, profile]);
 
   const leadingEmptyCells = useMemo(() => {
     if (!days.length) return 0;
@@ -213,8 +235,13 @@ export const HistoryPage: React.FC = () => {
 
   // Monthly grouped chronological daily logs (newest month first)
   const monthlyGroups = useMemo(
-    () => buildMonthlyGroupedHistory({ attendance, overtime, grade: activeGrade }),
-    [activeGrade, attendance, overtime]
+    () =>
+      buildMonthlyGroupedHistory({
+        attendance: ownedAttendance,
+        overtime: ownedOvertime,
+        grade: activeGrade,
+      }),
+    [activeGrade, ownedAttendance, ownedOvertime]
   );
 
   const totalLoggedDaysCount = useMemo(
@@ -223,29 +250,29 @@ export const HistoryPage: React.FC = () => {
   );
 
   const altHolidayLinks = useMemo(
-    () => buildAlternativeHolidayLinks(attendance, today),
-    [attendance, today]
+    () => buildAlternativeHolidayLinks(ownedAttendance, today),
+    [ownedAttendance, today]
   );
 
   const approvedLeaveDates = useMemo(
-    () => buildApprovedLeaveDateSet(leaves),
-    [leaves]
+    () => buildApprovedLeaveDateSet(ownedLeaves),
+    [ownedLeaves]
   );
 
   const holidayEventsByDate = useMemo(
-    () => getHolidayEventsByDateMap(holidayEvents),
-    [holidayEvents]
+    () => getHolidayEventsByDateMap(ownedHolidayEvents),
+    [ownedHolidayEvents]
   );
 
   const leavesByDate = useMemo(
-    () => getLeavesByDateMap(leaves, { includePending: false }),
-    [leaves]
+    () => getLeavesByDateMap(ownedLeaves, { includePending: false }),
+    [ownedLeaves]
   );
 
   const inspectedSummary = useMemo(() => {
     if (!inspectedDate) return null;
-    const att = attendance.find((a) => a.date === inspectedDate);
-    const ot = overtime.find((o) => o.date === inspectedDate);
+    const att = ownedAttendance.find((a) => a.date === inspectedDate);
+    const ot = ownedOvertime.find((o) => o.date === inspectedDate);
     const breakdown = calculateDailyEarningBreakdown({
       status: att?.status,
       dutyType: att?.duty_type,
@@ -285,12 +312,12 @@ export const HistoryPage: React.FC = () => {
     activeGrade,
     altHolidayLinks,
     approvedLeaveDates,
-    attendance,
     holidayEventsByDate,
     inspectedDate,
     leavePolicy.weekly_off_day,
     leavesByDate,
-    overtime,
+    ownedAttendance,
+    ownedOvertime,
   ]);
 
   const cancelHold = useCallback(() => {

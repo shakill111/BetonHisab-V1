@@ -45,6 +45,7 @@ import {
   getTodayIsoDate,
 } from '../utils/dateHelpers';
 import {
+  belongsToOwner,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
 } from '../utils/fridayDutyEngine';
@@ -62,6 +63,7 @@ export const DashboardPage: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
+    user,
     isDemoAccount,
     authLoading,
     language,
@@ -78,6 +80,8 @@ export const DashboardPage: React.FC = () => {
     holidayCompensationTarget,
     completedHolidayAdjustments,
   } = useApp();
+
+  const ownerUserId = user?.id ?? profile.id;
 
   const today = getTodayIsoDate();
   const currentMonth = getCurrentMonthYear();
@@ -99,6 +103,7 @@ export const DashboardPage: React.FC = () => {
 
   const payroll = useMemo(() => {
     return calculateMonthlyPayroll({
+      userId: ownerUserId,
       monthYear: currentMonth,
       profile,
       grade: activeGrade,
@@ -108,11 +113,11 @@ export const DashboardPage: React.FC = () => {
       holidayEvents,
       weeklyOffDay: leavePolicy.weekly_off_day,
     });
-  }, [currentMonth, profile, activeGrade, attendance, overtime, leaves, holidayEvents, leavePolicy.weekly_off_day]);
+  }, [ownerUserId, currentMonth, profile, activeGrade, attendance, overtime, leaves, holidayEvents, leavePolicy.weekly_off_day]);
 
   const presentDays = useMemo(() => {
-    return calculatePresentDaysForMonth(attendance, currentMonth, profile.id);
-  }, [attendance, currentMonth, profile.id]);
+    return calculatePresentDaysForMonth(attendance, currentMonth, ownerUserId);
+  }, [attendance, currentMonth, ownerUserId]);
 
   const snackRate =
     typeof profile.snack_bill_rate === 'number' &&
@@ -134,9 +139,9 @@ export const DashboardPage: React.FC = () => {
       hourlyOtRate: payroll.hourlyOtRate,
       snackRate,
       nightRate,
-      ownerUserId: profile.id,
+      ownerUserId,
     });
-  }, [nightRate, overtime, payroll.hourlyOtRate, profile.id, snackRate]);
+  }, [nightRate, overtime, ownerUserId, payroll.hourlyOtRate, snackRate]);
 
   const firstName = useMemo(() => {
     const raw = (profile.full_name || '').trim();
@@ -151,9 +156,11 @@ export const DashboardPage: React.FC = () => {
   // Merge attendance & overtime logs, sort newest-first, keep last 3 entries
   const recentLogs = useMemo<RecentFeedItem[]>(() => {
     const items: RecentFeedItem[] = [];
+    const ownedAttendance = attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId));
+    const ownedOvertime = overtime.filter((o) => belongsToOwner(o.user_id, ownerUserId));
 
-    for (const ot of overtime) {
-      const matchingAtt = attendance.find((a) => a.date === ot.date);
+    for (const ot of ownedOvertime) {
+      const matchingAtt = ownedAttendance.find((a) => a.date === ot.date);
       const isOtOnly = isOvertimeOnlyDutyRecord(ot, matchingAtt);
       const dayLabel = getRelativeDayLabel(ot.date, language, today);
       const hrsText = `${formatNumberLocalized(ot.hours, language, 1)} ${t('attendance.hoursSuffix')}`;
@@ -169,7 +176,7 @@ export const DashboardPage: React.FC = () => {
       });
     }
 
-    for (const att of attendance) {
+    for (const att of ownedAttendance) {
       const dayLabel = getRelativeDayLabel(att.date, language, today);
       const isGen = isGeneralDutyRecord(att);
       items.push({
@@ -197,7 +204,7 @@ export const DashboardPage: React.FC = () => {
         return a.type === 'ot' ? -1 : 1;
       })
       .slice(0, 3);
-  }, [attendance, language, overtime, t, today]);
+  }, [attendance, language, overtime, ownerUserId, t, today]);
 
   const monthSnackPay = payroll.snackBillCount * snackRate;
   const monthNightPay = payroll.nightBillCount * nightRate;
@@ -207,7 +214,8 @@ export const DashboardPage: React.FC = () => {
     payroll.attendanceBonusEarned +
     payroll.targetBonus +
     payroll.festivalBonus -
-    payroll.absenceDeduction;
+    payroll.absenceDeduction -
+    payroll.unpaidLeaveDeduction;
 
   const formatCompactMetric = (value: number, maxDecimals = 2) => {
     const decimals = Number.isInteger(value) ? 0 : maxDecimals === 2 && Number.isInteger(value * 10) ? 1 : maxDecimals;
@@ -215,12 +223,12 @@ export const DashboardPage: React.FC = () => {
   };
 
   const todayAttendance = useMemo(
-    () => attendance.find((a) => a.date === today) ?? null,
-    [attendance, today]
+    () => attendance.find((a) => belongsToOwner(a.user_id, ownerUserId) && a.date === today) ?? null,
+    [attendance, ownerUserId, today]
   );
   const todayOvertime = useMemo(
-    () => overtime.find((o) => o.date === today) ?? null,
-    [overtime, today]
+    () => overtime.find((o) => belongsToOwner(o.user_id, ownerUserId) && o.date === today) ?? null,
+    [overtime, ownerUserId, today]
   );
 
   const paydayInfo = useMemo(() => {
@@ -293,6 +301,7 @@ export const DashboardPage: React.FC = () => {
         today={today}
         language={language}
         profile={profile}
+        ownerUserId={ownerUserId}
         attendance={attendance}
         overtime={overtime}
         leaves={leaves}

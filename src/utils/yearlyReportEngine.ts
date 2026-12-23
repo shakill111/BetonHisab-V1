@@ -10,6 +10,7 @@ import type {
 } from '../types/rmg';
 import { calculateMonthSalary } from './salaryEngine';
 import { formatMonthYearLocalized, toBengaliDigits } from './dateHelpers';
+import { belongsToOwner } from './fridayDutyEngine';
 
 const EN_SHORT_MONTHS = [
   'Jan',
@@ -129,7 +130,7 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
 
   const slipMap = new Map<string, PaySlip>();
   for (const slip of paySlips) {
-    if (slip.user_id === userId && slip.month_year.startsWith(`${year}-`)) {
+    if (belongsToOwner(slip.user_id, userId) && slip.month_year.startsWith(`${year}-`)) {
       slipMap.set(slip.month_year, slip);
     }
   }
@@ -149,8 +150,8 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
 
     const saved = slipMap.get(monthYear);
     const hasMonthAttOrOt =
-      attendance.some((a) => a.user_id === userId && a.date.startsWith(monthYear)) ||
-      overtime.some((o) => o.user_id === userId && o.date.startsWith(monthYear));
+      attendance.some((a) => belongsToOwner(a.user_id, userId) && a.date.startsWith(monthYear)) ||
+      overtime.some((o) => belongsToOwner(o.user_id, userId) && o.date.startsWith(monthYear));
 
     if (saved) {
       const attBonus = round2(Number(saved.attendance_bonus) || 0);

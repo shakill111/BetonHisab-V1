@@ -163,9 +163,12 @@ export const FinalSettlementPage: React.FC = () => {
     overtime,
     leaves,
     holidayEvents,
+    leaveAdjustments,
     leavePolicy,
     paySlips,
   } = useApp();
+
+  const ownerUserId = user?.id ?? profile.id;
 
   const today = getTodayIsoDate();
   const defaultGross = useMemo(
@@ -262,7 +265,7 @@ export const FinalSettlementPage: React.FC = () => {
   const appReconciliation = useMemo(
     () =>
       reconcileAppDataForSettlement({
-        userId: user?.id,
+        userId: ownerUserId,
         joinDate,
         separationDate,
         profile,
@@ -272,6 +275,13 @@ export const FinalSettlementPage: React.FC = () => {
         leaves,
         paySlips,
         holidayEvents,
+        leaveAdjustments,
+        establishmentType: leavePolicy.establishment_type,
+        ageCategory: leavePolicy.worker_age_category,
+        customElDivisor:
+          leavePolicy.earned_leave_divisor_is_custom === true
+            ? leavePolicy.earned_leave_divisor
+            : null,
         weeklyOffDay: leavePolicy.weekly_off_day,
       }),
     [
@@ -279,13 +289,18 @@ export const FinalSettlementPage: React.FC = () => {
       attendance,
       holidayEvents,
       joinDate,
+      leaveAdjustments,
+      leavePolicy.earned_leave_divisor,
+      leavePolicy.earned_leave_divisor_is_custom,
+      leavePolicy.establishment_type,
       leavePolicy.weekly_off_day,
+      leavePolicy.worker_age_category,
       leaves,
       overtime,
+      ownerUserId,
       paySlips,
       profile,
       separationDate,
-      user?.id,
     ]
   );
 
@@ -335,6 +350,7 @@ export const FinalSettlementPage: React.FC = () => {
       establishmentType: leavePolicy.establishment_type,
       ageCategory: leavePolicy.worker_age_category,
       referenceDateIso: separationDate,
+      refusedLeaveDays: appReconciliation.earnedLeave.refusedLeaveDays,
     });
     return String(initCalc.remainingDays);
   });
@@ -417,6 +433,17 @@ export const FinalSettlementPage: React.FC = () => {
           ? appReconciliation.earnedLeave.appLoggedWorkedDays
           : appReconciliation.earnedLeave.hybridWorkedDays;
     setWorkedDaysForLeaveInput(String(worked));
+    const defaultPolicyDiv = getDefaultEarnedLeaveDivisor(
+      leavePolicy.worker_age_category,
+      separationDate,
+      leavePolicy.establishment_type
+    );
+    const segAccrual =
+      leaveSourceMode === 'logs' &&
+      leaveDivisor === defaultPolicyDiv &&
+      leavePolicy.earned_leave_divisor_is_custom !== true
+        ? appReconciliation.earnedLeave.segmentedAccrual
+        : null;
     const calc = calculateEarnedLeaveFromAttendance({
       presentDays: worked,
       takenAnnualLeaveDays: Math.max(0, Number(takenAnnualLeaveInput) || 0),
@@ -425,15 +452,25 @@ export const FinalSettlementPage: React.FC = () => {
       establishmentType: leavePolicy.establishment_type,
       ageCategory: leavePolicy.worker_age_category,
       referenceDateIso: separationDate,
+      refusedLeaveDays: appReconciliation.earnedLeave.refusedLeaveDays,
+      ...(segAccrual
+        ? {
+            grossEarnedDaysOverride: segAccrual.grossAccruedDays,
+            segmentedAccrual: segAccrual,
+          }
+        : {}),
     });
     setEarnedLeaveDaysInput(String(calc.remainingDays));
   }, [
     appReconciliation.earnedLeave.appLoggedWorkedDays,
     appReconciliation.earnedLeave.hybridWorkedDays,
+    appReconciliation.earnedLeave.refusedLeaveDays,
+    appReconciliation.earnedLeave.segmentedAccrual,
     appReconciliation.earnedLeave.tenureEstimatedWorkedDays,
     autoSyncLeaveFromTenure,
     leaveDivisor,
     leaveMaxCap,
+    leavePolicy.earned_leave_divisor_is_custom,
     leavePolicy.establishment_type,
     leavePolicy.worker_age_category,
     leaveSourceMode,
@@ -478,27 +515,49 @@ export const FinalSettlementPage: React.FC = () => {
     return calculateHourlyOtRate(numericBasic, custom, numericDearness);
   }, [numericBasic, numericDearness, profile.custom_ot_rate]);
 
-  const earnedLeavePreview = useMemo(
-    () =>
-      calculateEarnedLeaveFromAttendance({
-        presentDays: Math.max(0, Number(workedDaysForLeaveInput) || 0),
-        takenAnnualLeaveDays: Math.max(0, Number(takenAnnualLeaveInput) || 0),
-        divisor: leaveDivisor,
-        maxCapDays: leaveMaxCap,
-        establishmentType: leavePolicy.establishment_type,
-        ageCategory: leavePolicy.worker_age_category,
-        referenceDateIso: separationDate,
-      }),
-    [
-      leaveDivisor,
-      leaveMaxCap,
-      leavePolicy.establishment_type,
+  const earnedLeavePreview = useMemo(() => {
+    const defaultPolicyDiv = getDefaultEarnedLeaveDivisor(
       leavePolicy.worker_age_category,
       separationDate,
-      takenAnnualLeaveInput,
-      workedDaysForLeaveInput,
-    ]
-  );
+      leavePolicy.establishment_type
+    );
+    const segAccrual =
+      autoSyncLeaveFromTenure &&
+      leaveSourceMode === 'logs' &&
+      leaveDivisor === defaultPolicyDiv &&
+      leavePolicy.earned_leave_divisor_is_custom !== true
+        ? appReconciliation.earnedLeave.segmentedAccrual
+        : null;
+    return calculateEarnedLeaveFromAttendance({
+      presentDays: Math.max(0, Number(workedDaysForLeaveInput) || 0),
+      takenAnnualLeaveDays: Math.max(0, Number(takenAnnualLeaveInput) || 0),
+      divisor: leaveDivisor,
+      maxCapDays: leaveMaxCap,
+      establishmentType: leavePolicy.establishment_type,
+      ageCategory: leavePolicy.worker_age_category,
+      referenceDateIso: separationDate,
+      refusedLeaveDays: appReconciliation.earnedLeave.refusedLeaveDays,
+      ...(segAccrual
+        ? {
+            grossEarnedDaysOverride: segAccrual.grossAccruedDays,
+            segmentedAccrual: segAccrual,
+          }
+        : {}),
+    });
+  }, [
+    appReconciliation.earnedLeave.refusedLeaveDays,
+    appReconciliation.earnedLeave.segmentedAccrual,
+    autoSyncLeaveFromTenure,
+    leaveDivisor,
+    leaveMaxCap,
+    leavePolicy.earned_leave_divisor_is_custom,
+    leavePolicy.establishment_type,
+    leavePolicy.worker_age_category,
+    leaveSourceMode,
+    separationDate,
+    takenAnnualLeaveInput,
+    workedDaysForLeaveInput,
+  ]);
 
   const syncEarnedLeaveFromInputs = (
     nextWorked: string,
@@ -506,6 +565,19 @@ export const FinalSettlementPage: React.FC = () => {
     nextDivisor: EarnedLeaveDivisor,
     nextCap: EarnedLeaveMaxCap = leaveMaxCap
   ) => {
+    const defaultPolicyDiv = getDefaultEarnedLeaveDivisor(
+      leavePolicy.worker_age_category,
+      separationDate,
+      leavePolicy.establishment_type
+    );
+    const segAccrual =
+      autoSyncLeaveFromTenure &&
+      leaveSourceMode === 'logs' &&
+      nextDivisor === defaultPolicyDiv &&
+      Number(nextWorked) === appReconciliation.earnedLeave.appLoggedWorkedDays &&
+      leavePolicy.earned_leave_divisor_is_custom !== true
+        ? appReconciliation.earnedLeave.segmentedAccrual
+        : null;
     const calc = calculateEarnedLeaveFromAttendance({
       presentDays: Math.max(0, Number(nextWorked) || 0),
       takenAnnualLeaveDays: Math.max(0, Number(nextTaken) || 0),
@@ -514,6 +586,13 @@ export const FinalSettlementPage: React.FC = () => {
       establishmentType: leavePolicy.establishment_type,
       ageCategory: leavePolicy.worker_age_category,
       referenceDateIso: separationDate,
+      refusedLeaveDays: appReconciliation.earnedLeave.refusedLeaveDays,
+      ...(segAccrual
+        ? {
+            grossEarnedDaysOverride: segAccrual.grossAccruedDays,
+            segmentedAccrual: segAccrual,
+          }
+        : {}),
     });
     setEarnedLeaveDaysInput(String(calc.remainingDays));
   };
@@ -1943,7 +2022,7 @@ export const FinalSettlementPage: React.FC = () => {
                   taken: formatNumberLocalized(earnedLeavePreview.takenDays, language, 1),
                   remaining: formatNumberLocalized(earnedLeavePreview.remainingDays, language, 1),
                 })}
-                {earnedLeavePreview.cappedAtLimit
+                {earnedLeavePreview.cappedAtLimit && earnedLeavePreview.maxCapDays !== null
                   ? ` · ${t('settlement.earnedLeaveCapNote', {
                       cap: formatNumberLocalized(earnedLeavePreview.maxCapDays, language),
                     })}`

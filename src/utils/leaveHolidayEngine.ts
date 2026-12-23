@@ -371,17 +371,54 @@ export function getDefaultAccrualDivisorForEstablishment(
 }
 
 /**
- * Returns true when BLA Sec. 117(5)/(6) explicitly prescribes a statutory ordinary EL cap.
- * Newspaper and custom establishments require user/policy confirmation rather than a guessed cap.
+ * Returns the statutory ordinary Earned Leave cap under BLA Sec. 117(5)/(6), or `null` when
+ * the Act does not prescribe a fixed statutory cap for that establishment/age combination
+ * (e.g., newspaper, custom, or adolescent road transport).
  */
-export function isStatutoryEarnedLeaveCapDefined(establishmentType: EstablishmentType): boolean {
-  return (
-    establishmentType === 'factory' ||
-    establishmentType === 'road_transport' ||
-    establishmentType === 'tea_plantation' ||
-    establishmentType === 'shop' ||
-    establishmentType === 'commercial_industrial'
-  );
+export function getStatutoryEarnedLeaveCapOrNull(
+  establishmentType: EstablishmentType,
+  ageCategory: WorkerAgeCategory = 'adult'
+): number | null {
+  if (ageCategory === 'adolescent') {
+    switch (establishmentType) {
+      case 'factory':
+      case 'tea_plantation':
+        return 60; // Sec. 117(6)(a)
+      case 'commercial_industrial':
+      case 'shop':
+        return 80; // Sec. 117(6)(b)
+      case 'road_transport':
+      case 'newspaper':
+      case 'custom':
+      default:
+        return null;
+    }
+  }
+
+  switch (establishmentType) {
+    case 'factory':
+    case 'road_transport':
+      return 40; // Sec. 117(5)(a)
+    case 'tea_plantation':
+    case 'shop':
+    case 'commercial_industrial':
+      return 60; // Sec. 117(5)(b)
+    case 'newspaper':
+    case 'custom':
+    default:
+      return null;
+  }
+}
+
+/**
+ * Returns true when BLA Sec. 117(5)/(6) explicitly prescribes a statutory ordinary EL cap.
+ * Newspaper, custom, and adolescent road transport require user/policy confirmation rather than a guessed cap.
+ */
+export function isStatutoryEarnedLeaveCapDefined(
+  establishmentType: EstablishmentType,
+  ageCategory: WorkerAgeCategory = 'adult'
+): boolean {
+  return getStatutoryEarnedLeaveCapOrNull(establishmentType, ageCategory) !== null;
 }
 
 /**
@@ -689,7 +726,12 @@ export function countLeaveDaysInRange(
  * - OT-only duty (not present in `attendance`)
  * - Approved unpaid leave dates
  */
-export function countEligibleWorkedDaysForEarnedLeave(params: {
+/**
+ * Collects unique, strictly eligible worked ISO dates from attendance records for Earned Leave accrual.
+ * Shared single source of truth used by both `countEligibleWorkedDaysForEarnedLeave` and
+ * `calculateSegmentedEarnedLeaveAccrual` so historical periods never double-count or diverge.
+ */
+export function collectEligibleWorkedDatesForEarnedLeave(params: {
   attendance: AttendanceRecord[];
   overtime?: OvertimeRecord[];
   leaves?: LeaveRequest[];
@@ -698,7 +740,7 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
   asOfDate: string;
   weeklyOffDay?: number;
   ownerUserId?: string | null;
-}): number {
+}): string[] {
   const {
     attendance,
     overtime = [],
@@ -777,7 +819,106 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
     }
   }
 
-  return eligibleDates.size;
+  return Array.from(eligibleDates).sort();
+}
+
+export function countEligibleWorkedDaysForEarnedLeave(params: {
+  attendance: AttendanceRecord[];
+  overtime?: OvertimeRecord[];
+  leaves?: LeaveRequest[];
+  holidayEvents?: HolidayEvent[];
+  joinDate?: string;
+  asOfDate: string;
+  weeklyOffDay?: number;
+  ownerUserId?: string | null;
+}): number {
+  return collectEligibleWorkedDatesForEarnedLeave(params).length;
+}
+
+export interface SegmentedEarnedLeaveAccrual {
+  totalEligibleWorkedDays: number;
+  preAmendmentWorkedDays: number;
+  postAmendmentWorkedDays: number;
+  preAmendmentDivisor: number;
+  postAmendmentDivisor: number;
+  preAmendmentAccruedExact: number;
+  postAmendmentAccruedExact: number;
+  totalAccruedExact: number;
+  grossAccruedDays: number;
+  isSegmented: boolean;
+  amendmentDate: string;
+  usedCustomDivisor: boolean;
+}
+
+/**
+ * Date-aware segmented Earned Leave accrual across the 2026-04-10 adolescent factory amendment boundary.
+ * - Pre-amendment dates (< 2026-04-10) use the pre-amendment statutory divisor (e.g., 1:15 for adolescent factory).
+ * - On/after amendment dates (>= 2026-04-10) use the post-amendment statutory divisor (e.g., 1:14 for adolescent factory).
+ * - Adult workers and other establishments naturally resolve identical divisors across both periods.
+ * - Explicit custom divisor overrides apply uniformly to both segments without being overwritten.
+ * - Fractional days from both periods are combined BEFORE flooring (`floor(pre + post + 1e-9)`)
+ *   so worked days are never lost at the legal transition boundary.
+ */
+export function calculateSegmentedEarnedLeaveAccrual(params: {
+  eligibleWorkedDates: string[];
+  establishmentType: EstablishmentType;
+  ageCategory?: WorkerAgeCategory;
+  customDivisor?: number | null;
+  amendmentDate?: string;
+}): SegmentedEarnedLeaveAccrual {
+  const {
+    eligibleWorkedDates,
+    establishmentType,
+    ageCategory = 'adult',
+    customDivisor = null,
+    amendmentDate = ADOLESCENT_FACTORY_EL_AMENDMENT_DATE,
+  } = params;
+
+  const uniqueValidDates = new Set<string>();
+  for (const d of eligibleWorkedDates) {
+    if (isValidIsoDateString(d)) uniqueValidDates.add(d);
+  }
+
+  let preDays = 0;
+  let postDays = 0;
+  for (const d of uniqueValidDates) {
+    if (compareIsoDates(d, amendmentDate) < 0) {
+      preDays += 1;
+    } else {
+      postDays += 1;
+    }
+  }
+
+  const usedCustomDivisor =
+    typeof customDivisor === 'number' && Number.isFinite(customDivisor) && customDivisor > 0;
+
+  const preDivisor = usedCustomDivisor
+    ? Math.floor(customDivisor as number)
+    : getDefaultAccrualDivisorForEstablishment(establishmentType, ageCategory, '2026-04-09');
+  const postDivisor = usedCustomDivisor
+    ? Math.floor(customDivisor as number)
+    : getDefaultAccrualDivisorForEstablishment(establishmentType, ageCategory, amendmentDate);
+
+  const preExact = preDays / Math.max(1, preDivisor);
+  const postExact = postDays / Math.max(1, postDivisor);
+  const totalExact = preExact + postExact;
+  const grossAccruedDays = Math.floor(totalExact + 1e-9);
+  const isSegmented = preDays > 0 && postDays > 0 && preDivisor !== postDivisor;
+
+  return {
+    totalEligibleWorkedDays: uniqueValidDates.size,
+    preAmendmentWorkedDays: preDays,
+    postAmendmentWorkedDays: postDays,
+    preAmendmentDivisor: preDivisor,
+    postAmendmentDivisor: postDivisor,
+    preAmendmentAccruedExact: Math.round(preExact * 10000) / 10000,
+    postAmendmentAccruedExact: Math.round(postExact * 10000) / 10000,
+    totalAccruedExact: Math.round(totalExact * 10000) / 10000,
+    grossAccruedDays,
+    isSegmented,
+    amendmentDate,
+    usedCustomDivisor,
+  };
 }
 
 export interface AuthoritativeEarnedLeaveResult {
@@ -793,24 +934,26 @@ export interface AuthoritativeEarnedLeaveResult {
   usedDays: number;
   encashedDays: number;
   uncappedBalance: number;
-  maxAccumulationCap: number;
+  maxAccumulationCap: number | null;
   refusedLeaveProtectedDays?: number;
-  effectiveCapWithRefused?: number;
+  effectiveCapWithRefused?: number | null;
   cappedAtLimit: boolean;
   remainingDays: number;
   encashableDays: number;
+  segmentedAccrual?: SegmentedEarnedLeaveAccrual | null;
 }
 
 /**
  * Single authoritative Earned Leave (EL) calculation engine shared across
  * LeavesPage, FinalSettlementPage, and Balance Ledger.
+ * When `maxAccumulationCap` is `null`, no artificial statutory cap is applied.
  */
 export function calculateAuthoritativeEarnedLeave(params: {
   joinDate?: string;
   asOfDate: string;
   eligibleWorkedDays: number;
   divisor: number;
-  maxAccumulationCap: number;
+  maxAccumulationCap: number | null;
   minServiceMonths?: number;
   openingBalance?: number;
   carryForwardDays?: number;
@@ -819,10 +962,19 @@ export function calculateAuthoritativeEarnedLeave(params: {
   usedDays?: number;
   encashedDays?: number;
   encashmentEligible?: boolean;
+  grossAccruedDaysOverride?: number;
+  segmentedAccrual?: SegmentedEarnedLeaveAccrual | null;
 }): AuthoritativeEarnedLeaveResult {
   const safeWorked = Math.max(0, Math.floor(Number.isFinite(params.eligibleWorkedDays) ? params.eligibleWorkedDays : 0));
   const safeDivisor = Math.max(1, Math.floor(Number.isFinite(params.divisor) ? params.divisor : 18));
-  const safeCap = Math.max(1, Number.isFinite(params.maxAccumulationCap) ? params.maxAccumulationCap : 40);
+  const safeCap =
+    params.maxAccumulationCap === null
+      ? null
+      : typeof params.maxAccumulationCap === 'number' &&
+          Number.isFinite(params.maxAccumulationCap) &&
+          params.maxAccumulationCap > 0
+        ? params.maxAccumulationCap
+        : null;
   const minServiceMonths = Math.max(0, params.minServiceMonths ?? 12);
 
   let serviceMonths = 0;
@@ -832,7 +984,12 @@ export function calculateAuthoritativeEarnedLeave(params: {
   }
 
   const eligibleServiceCompleted = serviceMonths >= minServiceMonths;
-  const grossAccruedDays = eligibleServiceCompleted ? Math.floor(safeWorked / safeDivisor) : 0;
+  const computedGross =
+    typeof params.grossAccruedDaysOverride === 'number' &&
+    Number.isFinite(params.grossAccruedDaysOverride)
+      ? Math.max(0, Math.floor(params.grossAccruedDaysOverride))
+      : Math.floor(safeWorked / safeDivisor);
+  const grossAccruedDays = eligibleServiceCompleted ? computedGross : 0;
 
   const openingBalance = Number(params.openingBalance ?? 0) || 0;
   const carryForwardDays = Math.max(0, Number(params.carryForwardDays ?? 0) || 0);
@@ -841,7 +998,8 @@ export function calculateAuthoritativeEarnedLeave(params: {
   const usedDays = Math.max(0, Number(params.usedDays ?? 0) || 0);
   const encashedDays = Math.max(0, Number(params.encashedDays ?? 0) || 0);
 
-  // Sec. 117(5)/(6) caps ONLY the ordinary accumulated balance (excluding refused leave).
+  // Sec. 117(5)/(6) caps ONLY the ordinary accumulated balance (excluding refused leave)
+  // and ONLY when a statutory or explicit policy cap is defined.
   // Sec. 117(7) preserves duly refused leave separately BEYOND the ordinary cap instead of
   // discarding it or artificially raising the ordinary cap to 60 days for every establishment.
   const ordinaryRaw =
@@ -853,13 +1011,14 @@ export function calculateAuthoritativeEarnedLeave(params: {
     encashedDays;
   const uncappedBalance = Math.max(0, Math.round((ordinaryRaw + refusedLeaveAdjustments) * 100) / 100);
   const ordinaryPositive = Math.max(0, Math.round(ordinaryRaw * 100) / 100);
-  const cappedOrdinary = Math.min(safeCap, ordinaryPositive);
-  const cappedAtLimit = ordinaryRaw >= 0 && ordinaryPositive > safeCap;
+  const cappedOrdinary = safeCap !== null ? Math.min(safeCap, ordinaryPositive) : ordinaryPositive;
+  const cappedAtLimit = safeCap !== null && ordinaryRaw >= 0 && ordinaryPositive > safeCap;
   const remainingDays =
     ordinaryRaw >= 0
       ? Math.round((cappedOrdinary + refusedLeaveAdjustments) * 100) / 100
       : Math.max(0, Math.round((ordinaryRaw + refusedLeaveAdjustments) * 100) / 100);
-  const effectiveCapWithRefused = Math.round((safeCap + refusedLeaveAdjustments) * 100) / 100;
+  const effectiveCapWithRefused =
+    safeCap !== null ? Math.round((safeCap + refusedLeaveAdjustments) * 100) / 100 : null;
   const encashableDays = params.encashmentEligible === false ? 0 : remainingDays;
 
   return {
@@ -881,6 +1040,7 @@ export function calculateAuthoritativeEarnedLeave(params: {
     cappedAtLimit,
     remainingDays,
     encashableDays,
+    ...(params.segmentedAccrual !== undefined ? { segmentedAccrual: params.segmentedAccrual } : {}),
   };
 }
 
@@ -935,6 +1095,8 @@ export function computeLeaveBalanceForRule(params: {
   adjustments: LeaveBalanceAdjustment[];
   reservePendingBalance?: boolean;
   eligibleWorkedDaysForYear?: number;
+  segmentedAccrual?: SegmentedEarnedLeaveAccrual | null;
+  maxAccumulationCapOverride?: number | null;
   joinDate?: string;
   asOfDate?: string;
   ownerUserId?: string | null;
@@ -946,6 +1108,8 @@ export function computeLeaveBalanceForRule(params: {
     adjustments,
     reservePendingBalance = false,
     eligibleWorkedDaysForYear = 0,
+    segmentedAccrual = null,
+    maxAccumulationCapOverride,
     joinDate,
     asOfDate = `${year}-12-31`,
     ownerUserId,
@@ -1055,12 +1219,18 @@ export function computeLeaveBalanceForRule(params: {
   let remainingBalance = 0;
 
   if (rule.accrual_method === 'per_workday') {
+    const resolvedCap =
+      maxAccumulationCapOverride !== undefined
+        ? maxAccumulationCapOverride
+        : rule.max_accumulation > 0
+          ? rule.max_accumulation
+          : null;
     const el = calculateAuthoritativeEarnedLeave({
       joinDate,
       asOfDate,
       eligibleWorkedDays: eligibleWorkedDaysForYear,
       divisor: rule.accrual_rate > 0 ? rule.accrual_rate : 18,
-      maxAccumulationCap: rule.max_accumulation > 0 ? rule.max_accumulation : 40,
+      maxAccumulationCap: resolvedCap,
       minServiceMonths: rule.min_service_months,
       openingBalance,
       carryForwardDays: carryForward,
@@ -1069,6 +1239,12 @@ export function computeLeaveBalanceForRule(params: {
       usedDays: usedDays + (reservePendingBalance ? pendingDays : 0),
       encashedDays: encashment,
       encashmentEligible: rule.encashment_eligible,
+      ...(segmentedAccrual
+        ? {
+            grossAccruedDaysOverride: segmentedAccrual.grossAccruedDays,
+            segmentedAccrual,
+          }
+        : {}),
     });
     accruedLeave = el.grossAccruedDays;
     annualEntitlement = el.grossAccruedDays;
@@ -1174,7 +1350,7 @@ export function computeAllLeaveBalances(params: {
     ownerUserId,
   } = params;
 
-  const eligibleWorkedDaysForYear = countEligibleWorkedDaysForEarnedLeave({
+  const eligibleWorkedDates = collectEligibleWorkedDatesForEarnedLeave({
     attendance,
     overtime,
     leaves,
@@ -1185,6 +1361,32 @@ export function computeAllLeaveBalances(params: {
     ownerUserId,
   });
 
+  const ageCategory: WorkerAgeCategory = policy.worker_age_category ?? 'adult';
+  const customDivisor =
+    policy.earned_leave_divisor_is_custom === true && policy.earned_leave_divisor > 0
+      ? policy.earned_leave_divisor
+      : null;
+
+  const segmentedAccrual = calculateSegmentedEarnedLeaveAccrual({
+    eligibleWorkedDates,
+    establishmentType: policy.establishment_type,
+    ageCategory,
+    customDivisor,
+  });
+
+  const statutoryCapOrNull = getStatutoryEarnedLeaveCapOrNull(
+    policy.establishment_type,
+    ageCategory
+  );
+  const annualMaxCapOverride: number | null | undefined =
+    policy.earned_leave_max_cap_is_custom === true && policy.earned_leave_max_cap > 0
+      ? policy.earned_leave_max_cap
+      : policy.earned_leave_max_cap_is_custom === false
+        ? statutoryCapOrNull
+        : policy.earned_leave_max_cap > 0
+          ? policy.earned_leave_max_cap
+          : statutoryCapOrNull;
+
   return rules.map((rule) =>
     computeLeaveBalanceForRule({
       rule,
@@ -1192,7 +1394,13 @@ export function computeAllLeaveBalances(params: {
       leaves,
       adjustments,
       reservePendingBalance: policy.reserve_pending_balance,
-      eligibleWorkedDaysForYear,
+      eligibleWorkedDaysForYear: eligibleWorkedDates.length,
+      ...(rule.leave_type === 'annual' && rule.accrual_method === 'per_workday'
+        ? {
+            segmentedAccrual,
+            maxAccumulationCapOverride: annualMaxCapOverride,
+          }
+        : {}),
       joinDate,
       asOfDate,
       ownerUserId,
@@ -1242,6 +1450,7 @@ export function validateLeaveApplication(params: {
   existingLeaves: LeaveRequest[];
   attendance: AttendanceRecord[];
   allowIntentionalOverlap?: boolean;
+  ownerUserId?: string | null;
 }): LeaveValidationResult {
   const {
     editingId = null,
@@ -1257,7 +1466,13 @@ export function validateLeaveApplication(params: {
     existingLeaves,
     attendance,
     allowIntentionalOverlap = false,
+    ownerUserId,
   } = params;
+
+  const scopedExistingLeaves = existingLeaves.filter((lv) =>
+    belongsToOwner(lv.user_id, ownerUserId)
+  );
+  const scopedAttendance = attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId));
 
   const errors: LeaveValidationErrorCode[] = [];
   const warnings: LeaveValidationErrorCode[] = [];
@@ -1296,7 +1511,7 @@ export function validateLeaveApplication(params: {
   // Overlap check against active/pending leaves (ignore rejected, cancelled, draft, and self when editing)
   let conflictingLeave: LeaveRequest | null = null;
   if (!NON_DEDUCTING_LEAVE_STATUSES.has(status) && inclusive > 0) {
-    for (const lv of existingLeaves) {
+    for (const lv of scopedExistingLeaves) {
       if (editingId && lv.id === editingId) continue;
       if (NON_DEDUCTING_LEAVE_STATUSES.has(lv.status)) continue;
       const overlaps =
@@ -1333,7 +1548,7 @@ export function validateLeaveApplication(params: {
     inclusive > 0
   ) {
     const requestedDates = new Set(expandLeaveDates({ start_date: startDate, end_date: endDate }));
-    const hit = attendance.find(
+    const hit = scopedAttendance.find(
       (a) =>
         requestedDates.has(a.date) &&
         a.status !== 'absent' &&
@@ -1364,7 +1579,7 @@ export function validateLeaveApplication(params: {
       // When editing an existing active leave of the same type, restore its previous days for validation
       let priorCredit = 0;
       if (editingId) {
-        const prev = existingLeaves.find((l) => l.id === editingId);
+        const prev = scopedExistingLeaves.find((l) => l.id === editingId);
         if (prev && ACTIVE_LEAVE_STATUSES.has(prev.status) && prev.leave_type === leaveType) {
           priorCredit = getLeaveRecordDayCount(prev);
         }
@@ -1424,8 +1639,10 @@ export function validateHolidayEvent(params: {
   editingId?: string | null;
   event: Omit<HolidayEvent, 'id' | 'user_id'>;
   existingEvents: HolidayEvent[];
+  ownerUserId?: string | null;
 }): { valid: boolean; error: 'invalid_date' | 'name_required' | 'duplicate_cwh_link' | 'same_linked_date' | null } {
-  const { editingId = null, event, existingEvents } = params;
+  const { editingId = null, event, existingEvents, ownerUserId } = params;
+  const scopedEvents = existingEvents.filter((h) => belongsToOwner(h.user_id, ownerUserId));
   if (!isValidIsoDateString(event.date)) {
     return { valid: false, error: 'invalid_date' };
   }
@@ -1436,7 +1653,7 @@ export function validateHolidayEvent(params: {
     if (event.linked_duty_date === event.date) {
       return { valid: false, error: 'same_linked_date' };
     }
-    const duplicate = existingEvents.find(
+    const duplicate = scopedEvents.find(
       (h) =>
         h.id !== editingId &&
         h.status !== 'cancelled' &&

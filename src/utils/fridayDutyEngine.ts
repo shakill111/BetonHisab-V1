@@ -477,7 +477,7 @@ export function dedupeAttendanceByDate(
   const byDate = new Map<string, AttendanceRecord>();
   for (const row of records) {
     if (!row?.date) continue;
-    if (ownerUserId && row.user_id !== ownerUserId) continue;
+    if (!belongsToOwner(row.user_id, ownerUserId)) continue;
     const prev = byDate.get(row.date);
     byDate.set(row.date, prev ? pickPreferredAttendance(prev, row) : row);
   }

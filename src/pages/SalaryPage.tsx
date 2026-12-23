@@ -179,8 +179,9 @@ export const SalaryPage: React.FC = () => {
 
     if (saved && saved.locked !== false) {
       const targetBonus = saved.target_bonus ?? 0;
-      const adv = saved.advance_deduction ?? saved.deductions;
       const oth = saved.other_deduction ?? 0;
+      const adv =
+        saved.advance_deduction ?? Math.max(0, roundCurrency((saved.deductions ?? 0) - oth));
       const grossEarnings =
         saved.basic_salary +
         saved.ot_amount +

@@ -297,6 +297,19 @@ export function mergeHydratedProfile(params: {
       (typeof local?.custom_company_name === 'string' && local.custom_company_name) ||
       '';
 
+  const normalizeSchedule = (v: unknown): WageScheduleId | undefined =>
+    v === 'rmg-2023' || v === 'rmg-2026' ? v : undefined;
+
+  const resolvedWageScheduleId: WageScheduleId = dbIsStaleOrUnsynced
+    ? normalizeSchedule(local?.wage_schedule_id) ??
+      normalizeSchedule(meta?.wage_schedule_id) ??
+      normalizeSchedule(db?.wage_schedule_id) ??
+      'rmg-2026'
+    : normalizeSchedule(db?.wage_schedule_id) ??
+      normalizeSchedule(meta?.wage_schedule_id) ??
+      normalizeSchedule(local?.wage_schedule_id) ??
+      'rmg-2026';
+
   return {
     ...merged,
     id: params.uid,
@@ -304,7 +317,7 @@ export function mergeHydratedProfile(params: {
     custom_company_name: resolvedCustomCompanyName,
     grade_id: resolvedGradeId ?? null,
     join_date: resolvedJoinDate,
-    wage_schedule_id: 'rmg-2026',
+    wage_schedule_id: resolvedWageScheduleId,
     designation: resolvedDesignation,
     gender: resolvedGender,
   };

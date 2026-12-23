@@ -49,6 +49,8 @@ import {
 import {
   ADOLESCENT_FACTORY_EL_AMENDMENT_DATE,
   calculateAuthoritativeEarnedLeave,
+  calculateSegmentedEarnedLeaveAccrual,
+  collectEligibleWorkedDatesForEarnedLeave,
   computeAllLeaveBalances,
   computeLeaveBalanceForRule,
   countEligibleWorkedDaysForEarnedLeave,
@@ -57,11 +59,15 @@ import {
   evaluateMaternityEligibility,
   getDefaultAccrualDivisorForEstablishment,
   getDefaultEarnedLeaveCapForEstablishment,
+  getStatutoryEarnedLeaveCapOrNull,
   hasLegacyAdultFactoryElDivisorMismatch,
   isStatutoryEarnedLeaveCapDefined,
   normalizeLoadedLeavePolicy,
   resolveEffectiveLeaveRules,
+  validateHolidayEvent,
+  validateLeaveApplication,
 } from './leaveHolidayEngine';
+import { mergeHydratedProfile } from './profileHydrationHelpers';
 import { buildPaySlipMonthSummaries, calculateMonthSalary } from './salaryEngine';
 import { buildYearlyReportData } from './yearlyReportEngine';
 import { OFFICIAL_2023_GRADES, WAGE_SCHEDULES_METADATA } from '../data/rmgReference';
@@ -2164,4 +2170,486 @@ test('Phase 3 Final E: Final Settlement EL cap eliminates generic 60d fallback &
   assert.equal(customCap.maxCapDays, 45);
   assert.equal(customCap.remainingDays, 45);
 });
+
+test('Phase 3 Closure D-01: Segmented EL accrual across 2026-04-10 combines fractions before floor', () => {
+  // 10 dates before 2026-04-10 (10/15 = 0.6667) + 5 dates on/after 2026-04-10 (5/14 = 0.3571)
+  // Combined exact = 1.0238 -> floor = 1 (if floored separately: 0 + 0 = 0!)
+  const dates: string[] = [
+    '2026-03-29', '2026-03-30', '2026-03-31', '2026-04-01', '2026-04-02',
+    '2026-04-04', '2026-04-05', '2026-04-06', '2026-04-07', '2026-04-08',
+    '2026-04-10', '2026-04-11', '2026-04-12', '2026-04-13', '2026-04-14',
+    // Duplicate date MUST be deduplicated
+    '2026-04-10',
+  ];
+
+  const adolFactory = calculateSegmentedEarnedLeaveAccrual({
+    eligibleWorkedDates: dates,
+    establishmentType: 'factory',
+    ageCategory: 'adolescent',
+  });
+  assert.equal(adolFactory.amendmentDate, ADOLESCENT_FACTORY_EL_AMENDMENT_DATE);
+  assert.equal(adolFactory.totalEligibleWorkedDays, 15);
+  assert.equal(adolFactory.preAmendmentWorkedDays, 10);
+  assert.equal(adolFactory.postAmendmentWorkedDays, 5);
+  assert.equal(adolFactory.preAmendmentDivisor, 15);
+  assert.equal(adolFactory.postAmendmentDivisor, 14);
+  assert.equal(adolFactory.isSegmented, true);
+  assert.equal(adolFactory.usedCustomDivisor, false);
+  assert.equal(adolFactory.grossAccruedDays, 1);
+
+  // Adult factory MUST stay uniformly 1:18 across the amendment boundary
+  const adultFactory = calculateSegmentedEarnedLeaveAccrual({
+    eligibleWorkedDates: dates,
+    establishmentType: 'factory',
+    ageCategory: 'adult',
+  });
+  assert.equal(adultFactory.preAmendmentDivisor, 18);
+  assert.equal(adultFactory.postAmendmentDivisor, 18);
+  assert.equal(adultFactory.isSegmented, false);
+  assert.equal(adultFactory.grossAccruedDays, 0); // floor(15/18) = 0
+
+  // Custom divisor overrides BOTH segments uniformly
+  const customDiv = calculateSegmentedEarnedLeaveAccrual({
+    eligibleWorkedDates: dates,
+    establishmentType: 'factory',
+    ageCategory: 'adolescent',
+    customDivisor: 10,
+  });
+  assert.equal(customDiv.preAmendmentDivisor, 10);
+  assert.equal(customDiv.postAmendmentDivisor, 10);
+  assert.equal(customDiv.usedCustomDivisor, true);
+  assert.equal(customDiv.isSegmented, false);
+  assert.equal(customDiv.grossAccruedDays, 1); // floor(15/10) = 1
+
+  // Authoritative EL preserves segmented gross override when eligible service completed
+  const auth = calculateAuthoritativeEarnedLeave({
+    joinDate: '2024-01-01',
+    asOfDate: '2026-04-30',
+    eligibleWorkedDays: adolFactory.totalEligibleWorkedDays,
+    divisor: 14,
+    maxAccumulationCap: 60,
+    grossAccruedDaysOverride: adolFactory.grossAccruedDays,
+    segmentedAccrual: adolFactory,
+  });
+  assert.equal(auth.grossAccruedDays, 1);
+  assert.equal(auth.remainingDays, 1);
+  assert.equal(auth.segmentedAccrual?.isSegmented, true);
+});
+
+test('Phase 3 Closure D-02: Undefined statutory EL caps return null (no invented 40d fallback)', () => {
+  assert.equal(getStatutoryEarnedLeaveCapOrNull('newspaper', 'adult'), null);
+  assert.equal(getStatutoryEarnedLeaveCapOrNull('custom', 'adult'), null);
+  assert.equal(getStatutoryEarnedLeaveCapOrNull('road_transport', 'adolescent'), null);
+  assert.equal(isStatutoryEarnedLeaveCapDefined('road_transport', 'adolescent'), false);
+  assert.equal(isStatutoryEarnedLeaveCapDefined('road_transport', 'adult'), true);
+  assert.equal(getStatutoryEarnedLeaveCapOrNull('road_transport', 'adult'), 40);
+
+  for (const [est, age] of [
+    ['newspaper', 'adult'],
+    ['custom', 'adult'],
+    ['road_transport', 'adolescent'],
+  ] as const) {
+    const res = calculateEarnedLeaveFromAttendance({
+      presentDays: 1000,
+      establishmentType: est,
+      ageCategory: age,
+    });
+    assert.equal(res.statutoryCapDefined, false);
+    assert.equal(res.maxCapDays, null);
+    assert.equal(res.effectiveCapWithRefused, null);
+    assert.equal(res.cappedAtLimit, false);
+    assert.equal(res.remainingDays, res.grossEarnedDays);
+  }
+
+  // Explicit user-supplied cap on undefined statutory establishment MUST still be honored
+  const explicit = calculateEarnedLeaveFromAttendance({
+    presentDays: 1100, // floor(1100/11) = 100 for newspaper
+    establishmentType: 'newspaper',
+    ageCategory: 'adult',
+    maxCapDays: 50,
+  });
+  assert.equal(explicit.statutoryCapDefined, false);
+  assert.equal(explicit.maxCapDays, 50);
+  assert.equal(explicit.cappedAtLimit, true);
+  assert.equal(explicit.remainingDays, 50);
+
+  // Authoritative EL with null cap does not invent 40d cap
+  const authUncapped = calculateAuthoritativeEarnedLeave({
+    joinDate: '2020-01-01',
+    asOfDate: '2026-06-01',
+    eligibleWorkedDays: 990,
+    divisor: 11,
+    maxAccumulationCap: null,
+  });
+  assert.equal(authUncapped.maxAccumulationCap, null);
+  assert.equal(authUncapped.effectiveCapWithRefused, null);
+  assert.equal(authUncapped.cappedAtLimit, false);
+  assert.equal(authUncapped.remainingDays, 90);
+});
+
+test('Phase 3 Closure D-03: calculateFinalSettlement never silently truncates EL > 120 days', () => {
+  const res = calculateFinalSettlement({
+    joinDate: '2020-01-01',
+    separationDate: '2026-06-01',
+    basicWage: 12000,
+    grossSalary: 18000,
+    hourlyOtRate: 115.38,
+    separationReason: 'resignation',
+    noticeServedOrGiven: true,
+    gratuityPolicy: 'statutory',
+    unavailedEarnedLeaveDays: 130, // e.g., 80 ordinary cap + 50 formally refused days
+    pendingWorkedDays: 0,
+    pendingOtHours: 0,
+  });
+  assert.equal(res.leaveEncashmentDays, 130);
+  assert.equal(res.leaveEncashmentAmount, roundCurrency((18000 / 30) * 130));
+});
+
+test('Phase 3 Closure D-05: mergeHydratedProfile preserves persisted rmg-2023 wage_schedule_id', () => {
+  const localProfile: WorkerProfile = {
+    ...BASE_PROFILE,
+    id: 'user-1',
+    wage_schedule_id: 'rmg-2026',
+  };
+  const merged = mergeHydratedProfile({
+    uid: 'user-1',
+    dbProfile: {
+      id: 'user-1',
+      full_name: 'Worker One',
+      wage_schedule_id: 'rmg-2023',
+      base_salary: 12500,
+    },
+    meta: undefined,
+    localProfile,
+    preferLocalOrMeta: false,
+  });
+  assert.equal(merged.id, 'user-1');
+  assert.equal(merged.wage_schedule_id, 'rmg-2023');
+
+  // When DB is stale/unsynced, local rmg-2023 MUST win over db rmg-2026
+  const mergedStaleDb = mergeHydratedProfile({
+    uid: 'user-1',
+    dbProfile: { id: 'user-1', wage_schedule_id: 'rmg-2026' },
+    meta: { db_synced: false },
+    localProfile: { ...localProfile, wage_schedule_id: 'rmg-2023' },
+  });
+  assert.equal(mergedStaleDb.wage_schedule_id, 'rmg-2023');
+});
+
+test('Phase 3 Closure D-06: Strict belongsToOwner isolation across dedupe, validators, and yearly report', () => {
+  const owner = 'user-owner-1';
+  const foreign = 'user-foreign-2';
+
+  const att: AttendanceRecord[] = [
+    { id: 'a1', user_id: owner, date: '2026-05-04', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'a2', user_id: '', date: '2026-05-05', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'a3', user_id: '   ', date: '2026-05-06', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'a4', user_id: foreign, date: '2026-05-07', status: 'present', is_holiday_adjustment: false, note: '' },
+  ];
+  const deduped = dedupeAttendanceByDate(att, { ownerUserId: owner });
+  assert.deepEqual(deduped.map((r) => r.id), ['a1']);
+
+  const rules = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: createDefaultLeavePolicySettings(),
+    customRules: [],
+    referenceDateIso: '2026-05-10',
+  });
+  const balances = computeAllLeaveBalances({
+    rules,
+    year: 2026,
+    leaves: [],
+    adjustments: [],
+    attendance: deduped,
+    overtime: [],
+    holidayEvents: [],
+    policy: createDefaultLeavePolicySettings(),
+    joinDate: '2023-01-01',
+    asOfDate: '2026-05-10',
+    ownerUserId: owner,
+  });
+
+  // Foreign & blank-owner overlapping leave MUST NOT block owner's leave application
+  const leaveCheck = validateLeaveApplication({
+    editingId: null,
+    leaveType: 'casual',
+    customCategoryId: null,
+    startDate: '2026-05-12',
+    endDate: '2026-05-12',
+    dayPortion: 'full_day',
+    status: 'pending',
+    reason: 'Personal',
+    rules,
+    balances,
+    existingLeaves: [
+      {
+        id: 'l-foreign',
+        user_id: foreign,
+        leave_type: 'casual',
+        start_date: '2026-05-12',
+        end_date: '2026-05-12',
+        status: 'approved',
+        reason: 'Other user',
+      },
+      {
+        id: 'l-blank',
+        user_id: '   ',
+        leave_type: 'casual',
+        start_date: '2026-05-12',
+        end_date: '2026-05-12',
+        status: 'approved',
+        reason: 'Blank owner',
+      },
+    ],
+    attendance: att,
+    allowIntentionalOverlap: false,
+    ownerUserId: owner,
+  });
+  assert.equal(leaveCheck.valid, true);
+
+  // Foreign & blank-owner holiday event MUST NOT trigger duplicate conflict
+  const holidayCheck = validateHolidayEvent({
+    editingId: null,
+    event: {
+      date: '2026-05-20',
+      name_en: 'Owner Holiday',
+      name_bn: 'ছুটি',
+      event_type: 'factory_declared_holiday',
+      is_paid: true,
+      source_ref: '',
+      effective_year: 2026,
+      note: '',
+      status: 'active',
+    },
+    existingEvents: [
+      {
+        id: 'h-foreign',
+        user_id: foreign,
+        date: '2026-05-20',
+        name_en: 'Foreign Holiday',
+        name_bn: 'অন্য',
+        event_type: 'factory_declared_holiday',
+        is_paid: true,
+        source_ref: '',
+        effective_year: 2026,
+        note: '',
+        status: 'active',
+      },
+      {
+        id: 'h-blank',
+        user_id: '',
+        date: '2026-05-20',
+        name_en: 'Blank Holiday',
+        name_bn: 'খালি',
+        event_type: 'factory_declared_holiday',
+        is_paid: true,
+        source_ref: '',
+        effective_year: 2026,
+        note: '',
+        status: 'active',
+      },
+    ],
+    ownerUserId: owner,
+  });
+  assert.equal(holidayCheck.valid, true);
+
+  // Yearly report ignores foreign & blank-owner rows
+  const profile: WorkerProfile = { ...BASE_PROFILE, id: owner };
+  const report = buildYearlyReportData({
+    userId: owner,
+    year: 2026,
+    profile,
+    grade: GRADE_2_2026,
+    attendance: [
+      { id: 'f1', user_id: foreign, date: '2026-02-01', status: 'present', is_holiday_adjustment: false, note: '' },
+      { id: 'b1', user_id: '', date: '2026-03-01', status: 'present', is_holiday_adjustment: false, note: '' },
+    ],
+    overtime: [
+      {
+        id: 'fo1',
+        user_id: foreign,
+        date: '2026-02-01',
+        hours: 5,
+        snack_bill: true,
+        night_bill: false,
+        calculated_amount: 600,
+      },
+    ],
+    paySlips: [
+      {
+        id: 's-blank',
+        user_id: '  ',
+        month_year: '2026-01',
+        basic_salary: 20000,
+        ot_hours: 10,
+        ot_amount: 1000,
+        allowances: 0,
+        attendance_bonus: 500,
+        festival_bonus: 0,
+        deductions: 0,
+        net_salary: 21500,
+        locked: true,
+      },
+    ],
+    language: 'en',
+  });
+  assert.equal(report.hasAnyData, false);
+  assert.equal(report.activeMonthsCount, 0);
+  assert.equal(report.totalEarned, 0);
+});
+
+test('Phase 3 Closure D-07: Split-shift OT entries share cumulative daily 16h payable cap while preserving bills', () => {
+  const owner = 'user-ot-1';
+  const profile: WorkerProfile = {
+    ...BASE_PROFILE,
+    id: owner,
+    attendance_bonus: 0,
+    target_bonus: 0,
+    snack_bill_rate: 40,
+    night_bill_rate: 120,
+    dearness_allowance: 0,
+  };
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'ot-morning',
+      user_id: owner,
+      date: '2026-05-05',
+      hours: 10,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 0,
+    },
+    {
+      id: 'ot-night',
+      user_id: owner,
+      date: '2026-05-05',
+      hours: 10,
+      snack_bill: false,
+      night_bill: true,
+      calculated_amount: 0,
+    },
+  ];
+  const payroll = calculateMonthlyPayroll({
+    userId: owner,
+    monthYear: '2026-05',
+    profile,
+    grade: GRADE_2_2026,
+    attendance: [
+      { id: 'att-1', user_id: owner, date: '2026-05-05', status: 'present', is_holiday_adjustment: false, note: '' },
+    ],
+    overtime,
+    maxPayableDailyOtHours: DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
+  });
+  assert.equal(payroll.recordedOtHours, 20);
+  assert.equal(payroll.payableOtHours, 16); // capped cumulatively across both entries on 2026-05-05
+  assert.equal(payroll.totalOtHours, 20); // display total stays recordedOtHours while pay uses payableOtHours
+  assert.equal(payroll.otAmount, roundCurrency(16 * payroll.hourlyOtRate));
+  assert.equal(payroll.snackBillCount, 1);
+  assert.equal(payroll.nightBillCount, 1);
+  assert.equal(payroll.otBillsPay, 160);
+});
+
+test('Phase 3 Closure D-08/D-09/D-10: Unpaid leave net reconciliation, locked slip fallback, and settlement refused leave', () => {
+  const owner = 'user-parity-1';
+  const profile: WorkerProfile = {
+    ...BASE_PROFILE,
+    id: owner,
+    join_date: '2024-01-01',
+    attendance_bonus: 1000,
+    target_bonus: 0,
+    snack_bill_rate: 30,
+    night_bill_rate: 100,
+  };
+  const lwpLeave: LeaveRequest = {
+    id: 'lv-lwp',
+    user_id: owner,
+    leave_type: 'unpaid',
+    start_date: '2026-05-04',
+    end_date: '2026-05-05',
+    status: 'approved',
+    reason: 'LWP',
+  };
+  const payroll = calculateMonthlyPayroll({
+    userId: owner,
+    monthYear: '2026-05',
+    profile,
+    grade: GRADE_2_2026,
+    attendance: [
+      { id: 'p1', user_id: owner, date: '2026-05-06', status: 'present', is_holiday_adjustment: false, note: '' },
+    ],
+    overtime: [],
+    leaves: [lwpLeave],
+  });
+  assert.ok(payroll.unpaidLeaveDeduction > 0);
+  // Dashboard Card 3 net reconciliation formula MUST match payroll.netSalary exactly
+  const monthOtTotalTaka =
+    payroll.otAmount + payroll.snackBillCount * 30 + payroll.nightBillCount * 100;
+  const dashboardNetAdj =
+    payroll.holidayDutyBonus +
+    payroll.attendanceBonusEarned +
+    payroll.targetBonus +
+    payroll.festivalBonus -
+    payroll.absenceDeduction -
+    payroll.unpaidLeaveDeduction;
+  assert.equal(
+    roundCurrency(payroll.grossBaseSalary + monthOtTotalTaka + dashboardNetAdj),
+    payroll.netSalary
+  );
+
+  // SalaryPage D-09 locked slip deduction split fallback avoids double-counting other_deduction
+  const savedLocked = { deductions: 1000, other_deduction: 300, advance_deduction: undefined };
+  const oth = savedLocked.other_deduction ?? 0;
+  const adv = savedLocked.advance_deduction ?? Math.max(0, roundCurrency(savedLocked.deductions - oth));
+  assert.equal(oth, 300);
+  assert.equal(adv, 700);
+  assert.equal(adv + oth, savedLocked.deductions);
+
+  // Reconcile exposes segmentedAccrual and owner-isolated refusedLeaveDays
+  const adjustments: LeaveBalanceAdjustment[] = [
+    {
+      id: 'adj-owner',
+      user_id: owner,
+      leave_type: 'annual',
+      leave_year: 2026,
+      adjustment_type: 'refused_leave_adjustment',
+      days: 7,
+      effective_date: '2026-04-15',
+      reason: 'Refused by management',
+    },
+    {
+      id: 'adj-foreign',
+      user_id: 'other-user',
+      leave_type: 'annual',
+      leave_year: 2026,
+      adjustment_type: 'refused_leave_adjustment',
+      days: 99,
+      effective_date: '2026-04-15',
+      reason: 'Other user',
+    },
+  ];
+  const attAcrossBoundary: AttendanceRecord[] = [
+    { id: 'b1', user_id: owner, date: '2026-04-08', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'b2', user_id: owner, date: '2026-04-12', status: 'present', is_holiday_adjustment: false, note: '' },
+  ];
+  const rec = reconcileAppDataForSettlement({
+    userId: owner,
+    joinDate: '2024-01-01',
+    separationDate: '2026-04-30',
+    profile,
+    grade: GRADE_2_2026,
+    attendance: attAcrossBoundary,
+    overtime: [],
+    leaves: [],
+    paySlips: [],
+    leaveAdjustments: adjustments,
+    establishmentType: 'factory',
+    ageCategory: 'adolescent',
+  });
+  assert.equal(rec.earnedLeave.refusedLeaveDays, 7);
+  assert.equal(rec.earnedLeave.segmentedAccrual?.isSegmented, true);
+  assert.equal(rec.earnedLeave.segmentedAccrual?.preAmendmentDivisor, 15);
+  assert.equal(rec.earnedLeave.segmentedAccrual?.postAmendmentDivisor, 14);
+});
+
+
 

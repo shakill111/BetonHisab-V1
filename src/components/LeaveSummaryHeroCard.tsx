@@ -280,6 +280,7 @@ interface LeaveSummaryHeroCardProps {
   today: string;
   language: 'bn' | 'en';
   profile: WorkerProfile;
+  ownerUserId?: string;
   attendance: AttendanceRecord[];
   overtime: OvertimeRecord[];
   leaves: LeaveRequest[];
@@ -297,6 +298,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
   today,
   language,
   profile,
+  ownerUserId,
   attendance,
   overtime,
   leaves,
@@ -313,6 +315,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
   const reduceMotion = Boolean(useReducedMotion());
   const currentYear = getTodayYearSafe();
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+  const resolvedOwnerUserId = ownerUserId ?? profile.id;
 
   const items = useMemo<DialItemData[]>(() => {
     const effectiveRules = resolveEffectiveLeaveRules({
@@ -333,7 +336,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
       policy: leavePolicy,
       joinDate: profile.join_date,
       asOfDate: today,
-      ownerUserId: profile.id,
+      ownerUserId: resolvedOwnerUserId,
     });
 
     return [...effectiveRules]
@@ -375,6 +378,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
     leaves,
     overtime,
     profile.join_date,
+    resolvedOwnerUserId,
     today,
   ]);
 

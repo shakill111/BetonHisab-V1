@@ -46,14 +46,16 @@ import {
 import { belongsToOwner, buildAlternativeHolidayLinks } from '../utils/fridayDutyEngine';
 import {
   calculateAuthoritativeEarnedLeave,
+  calculateSegmentedEarnedLeaveAccrual,
+  collectEligibleWorkedDatesForEarnedLeave,
   computeAllLeaveBalances,
-  countEligibleWorkedDaysForEarnedLeave,
   evaluateMaternityEligibility,
   getDefaultAccrualDivisorForEstablishment,
   getDefaultEarnedLeaveCapForEstablishment,
   getHolidayEventTypeBadgeColor,
   getLeaveRecordDayCount,
   getLeaveRecordYear,
+  getStatutoryEarnedLeaveCapOrNull,
   getTodayYearSafe,
   hasLegacyAdultFactoryElDivisorMismatch,
   isStatutoryEarnedLeaveCapDefined,
@@ -323,9 +325,9 @@ export const LeavesPage: React.FC = () => {
     ]
   );
 
-  const eligibleWorkedDays = useMemo(
+  const eligibleWorkedDates = useMemo(
     () =>
-      countEligibleWorkedDaysForEarnedLeave({
+      collectEligibleWorkedDatesForEarnedLeave({
         attendance,
         overtime,
         leaves,
@@ -347,6 +349,8 @@ export const LeavesPage: React.FC = () => {
     ]
   );
 
+  const eligibleWorkedDays = eligibleWorkedDates.length;
+
   const annualRule = useMemo(
     () => effectiveRules.find((r) => r.leave_type === 'annual') ?? null,
     [effectiveRules]
@@ -364,12 +368,38 @@ export const LeavesPage: React.FC = () => {
         a.leave_year === selectedYear &&
         a.leave_type === 'annual'
     );
+    const estType = leavePolicy.establishment_type ?? 'factory';
+    const ageCat = leavePolicy.worker_age_category ?? 'adult';
+    const isCustomDivisor = leavePolicy.earned_leave_divisor_is_custom === true;
+    const isLegacyDivisor =
+      leavePolicy.earned_leave_divisor_is_custom === undefined &&
+      typeof leavePolicy.earned_leave_divisor === 'number' &&
+      leavePolicy.earned_leave_divisor > 0;
+    const customDivisorOverride =
+      isCustomDivisor || isLegacyDivisor
+        ? leavePolicy.earned_leave_divisor
+        : null;
+    const segmentedAccrual = calculateSegmentedEarnedLeaveAccrual({
+      eligibleWorkedDates,
+      establishmentType: estType,
+      ageCategory: ageCat,
+      customDivisor: customDivisorOverride,
+    });
+    const resolvedCap: number | null =
+      leavePolicy.earned_leave_max_cap_is_custom === false
+        ? getStatutoryEarnedLeaveCapOrNull(estType, ageCat)
+        : annualRule?.max_accumulation && annualRule.max_accumulation > 0
+          ? annualRule.max_accumulation
+          : leavePolicy.earned_leave_max_cap && leavePolicy.earned_leave_max_cap > 0
+            ? leavePolicy.earned_leave_max_cap
+            : getStatutoryEarnedLeaveCapOrNull(estType, ageCat);
+
     return calculateAuthoritativeEarnedLeave({
       joinDate: profile.join_date,
       asOfDate: asOfDateForYear,
       eligibleWorkedDays,
       divisor: annualRule?.accrual_rate || leavePolicy.earned_leave_divisor || 18,
-      maxAccumulationCap: annualRule?.max_accumulation || leavePolicy.earned_leave_max_cap || 40,
+      maxAccumulationCap: resolvedCap,
       minServiceMonths: annualRule?.min_service_months ?? 12,
       openingBalance: annualAdjs
         .filter((a) => a.adjustment_type === 'opening_balance')
@@ -386,6 +416,8 @@ export const LeavesPage: React.FC = () => {
       usedDays: annualBalance?.used_leave ?? 0,
       encashedDays: annualBalance?.encashment ?? 0,
       encashmentEligible: annualRule?.encashment_eligible ?? true,
+      grossAccruedDaysOverride: segmentedAccrual.grossAccruedDays,
+      segmentedAccrual,
     });
   }, [
     leaveAdjustments,
@@ -393,10 +425,15 @@ export const LeavesPage: React.FC = () => {
     selectedYear,
     profile.join_date,
     asOfDateForYear,
+    eligibleWorkedDates,
     eligibleWorkedDays,
     annualRule,
+    leavePolicy.establishment_type,
+    leavePolicy.worker_age_category,
     leavePolicy.earned_leave_divisor,
+    leavePolicy.earned_leave_divisor_is_custom,
     leavePolicy.earned_leave_max_cap,
+    leavePolicy.earned_leave_max_cap_is_custom,
     annualBalance,
   ]);
 
@@ -411,38 +448,52 @@ export const LeavesPage: React.FC = () => {
     [profile.join_date, profile.gender, startDate, todayIso]
   );
 
+  const ownedAttendance = useMemo(
+    () => attendance.filter((a) => belongsToOwner(a.user_id, ownerUserId)),
+    [attendance, ownerUserId]
+  );
+
   const altHolidayLinks = useMemo(
-    () => buildAlternativeHolidayLinks(attendance, todayIso),
-    [attendance, todayIso]
+    () => buildAlternativeHolidayLinks(ownedAttendance, todayIso),
+    [ownedAttendance, todayIso]
   );
 
   const yearLeaves = useMemo(
     () =>
       leaves
+        .filter((lv) => belongsToOwner(lv.user_id, ownerUserId))
         .filter((lv) => getLeaveRecordYear(lv) === selectedYear)
         .filter((lv) => statusFilter === 'all' || lv.status === statusFilter),
-    [leaves, selectedYear, statusFilter]
+    [leaves, ownerUserId, selectedYear, statusFilter]
   );
 
   const yearHolidays = useMemo(
     () =>
       holidayEvents
+        .filter((h) => belongsToOwner(h.user_id, ownerUserId))
         .filter((h) => h.effective_year === selectedYear || h.date.startsWith(String(selectedYear)))
         .sort((a, b) => a.date.localeCompare(b.date)),
-    [holidayEvents, selectedYear]
+    [holidayEvents, ownerUserId, selectedYear]
   );
 
   const yearAdjustments = useMemo(
-    () => leaveAdjustments.filter((a) => a.leave_year === selectedYear),
-    [leaveAdjustments, selectedYear]
+    () =>
+      leaveAdjustments.filter(
+        (a) => belongsToOwner(a.user_id, ownerUserId) && a.leave_year === selectedYear
+      ),
+    [leaveAdjustments, ownerUserId, selectedYear]
   );
 
   const yearOptions = useMemo(() => {
     const years = new Set<number>([currentYear - 1, currentYear, currentYear + 1]);
-    for (const lv of leaves) years.add(getLeaveRecordYear(lv));
-    for (const h of holidayEvents) years.add(h.effective_year);
+    for (const lv of leaves) {
+      if (belongsToOwner(lv.user_id, ownerUserId)) years.add(getLeaveRecordYear(lv));
+    }
+    for (const h of holidayEvents) {
+      if (belongsToOwner(h.user_id, ownerUserId)) years.add(h.effective_year);
+    }
     return Array.from(years).sort((a, b) => b - a);
-  }, [currentYear, leaves, holidayEvents]);
+  }, [currentYear, leaves, holidayEvents, ownerUserId]);
 
   const getRuleLabel = (rule: { leave_type: LeaveType; label_en: string; label_bn: string }) =>
     language === 'bn' ? rule.label_bn || rule.label_en : rule.label_en || rule.label_bn;
@@ -507,6 +558,7 @@ export const LeavesPage: React.FC = () => {
       existingLeaves: leaves,
       attendance,
       allowIntentionalOverlap: leavePolicy.allow_intentional_overlap,
+      ownerUserId,
     });
 
     if (!validation.valid) {
@@ -652,6 +704,7 @@ export const LeavesPage: React.FC = () => {
       editingId: editingHoliday?.id ?? null,
       event: candidate,
       existingEvents: holidayEvents,
+      ownerUserId,
     });
     if (!check.valid) {
       setHolidayError(t(`leaves.holidayErr_${check.error}`));
@@ -1419,7 +1472,9 @@ export const LeavesPage: React.FC = () => {
                 <p className="text-[var(--text-muted)] font-semibold">{t('leaves.elRemainingCap')}</p>
                 <p className="text-lg font-extrabold text-[var(--text-primary)] mt-0.5">
                   {formatNumberLocalized(authoritativeEl.remainingDays, language)} /{' '}
-                  {formatNumberLocalized(authoritativeEl.maxAccumulationCap, language)}
+                  {authoritativeEl.maxAccumulationCap !== null
+                    ? formatNumberLocalized(authoritativeEl.maxAccumulationCap, language)
+                    : '∞'}
                 </p>
               </div>
             </div>
