@@ -901,25 +901,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? prev.overtime
                 : [],
             leaves: Array.isArray(leaveData)
-              ? (leaveData as LeaveRequest[])
+              ? (leaveData as LeaveRequest[]).filter((row) => belongsToOwner(row.user_id, uid))
               : isSameUser
                 ? prev.leaves
                 : [],
             holidayEvents:
               !holidayRes.error && Array.isArray(holidayRes.data)
-                ? (holidayRes.data as HolidayEvent[])
+                ? (holidayRes.data as HolidayEvent[]).filter((row) =>
+                    belongsToOwner(row.user_id, uid)
+                  )
                 : isSameUser
                   ? prev.holidayEvents
                   : [],
             leaveRules:
               !rulesRes.error && Array.isArray(rulesRes.data)
-                ? (rulesRes.data as LeaveCategoryRule[])
+                ? (rulesRes.data as LeaveCategoryRule[]).filter((row) =>
+                    belongsToOwner(row.user_id, uid)
+                  )
                 : isSameUser
                   ? prev.leaveRules
                   : [],
             leaveAdjustments:
               !adjustmentsRes.error && Array.isArray(adjustmentsRes.data)
-                ? (adjustmentsRes.data as LeaveBalanceAdjustment[])
+                ? (adjustmentsRes.data as LeaveBalanceAdjustment[]).filter((row) =>
+                    belongsToOwner(row.user_id, uid)
+                  )
                 : isSameUser
                   ? prev.leaveAdjustments
                   : [],
@@ -3481,11 +3487,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       supportingDocRef?: string;
       leaveYear?: number;
     }): Promise<LeaveRequest> => {
-      const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+      if (!userId) throw new Error('Active user required');
       const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       const targetStatus: LeaveStatus = params.status ?? 'pending';
-      const dayPortion: LeaveDayPortion = params.dayPortion ?? 'full_day';
+      const rawDayPortion: LeaveDayPortion = params.dayPortion ?? 'full_day';
+      const dayPortion: LeaveDayPortion =
+        params.startDate === params.endDate ? rawDayPortion : 'full_day';
       const totalDays = getLeaveRecordDayCount({
         start_date: params.startDate,
         end_date: params.endDate,
@@ -3567,15 +3576,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         note?: string;
       }
     ): Promise<void> => {
-      const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+      if (!userId) throw new Error('Active user required');
       const opEpoch = authEpochRef.current;
-      const existing = stateRef.current.leaves.find((l) => l.id === leaveId);
+      const existing = stateRef.current.leaves.find(
+        (l) => l.id === leaveId && belongsToOwner(l.user_id, userId)
+      );
       if (!existing) throw new Error('Leave record not found');
 
       const nowIso = new Date().toISOString();
       const nextStart = patch.startDate ?? existing.start_date;
       const nextEnd = patch.endDate ?? existing.end_date;
-      const nextPortion = patch.dayPortion ?? existing.day_portion ?? 'full_day';
+      const rawNextPortion = patch.dayPortion ?? existing.day_portion ?? 'full_day';
+      const nextPortion: LeaveDayPortion =
+        nextStart !== nextEnd && patch.dayPortion === undefined ? 'full_day' : rawNextPortion;
       const nextTotalDays = getLeaveRecordDayCount({
         start_date: nextStart,
         end_date: nextEnd,
@@ -3636,7 +3650,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setState((prev) => ({
         ...prev,
-        leaves: prev.leaves.map((l) => (l.id === leaveId ? updated : l)),
+        leaves: prev.leaves.map((l) =>
+          l.id === leaveId && belongsToOwner(l.user_id, userId) ? updated : l
+        ),
       }));
     },
     []
@@ -3652,7 +3668,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Explicit permanent hard delete
   const deleteLeaveRecord = useCallback(async (leaveId: string): Promise<void> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
+    const existing = stateRef.current.leaves.find(
+      (l) => l.id === leaveId && belongsToOwner(l.user_id, userId)
+    );
+    if (!existing) return;
     const opEpoch = authEpochRef.current;
     if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(leaveId)) {
       const res = await supabase
@@ -3665,7 +3686,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setState((prev) => ({
       ...prev,
-      leaves: prev.leaves.filter((l) => l.id !== leaveId),
+      leaves: prev.leaves.filter((l) => !(l.id === leaveId && belongsToOwner(l.user_id, userId))),
     }));
   }, []);
 
@@ -3678,10 +3699,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const upsertHolidayEvent = useCallback(
     async (event: Omit<HolidayEvent, 'id' | 'user_id'> & { id?: string }): Promise<HolidayEvent> => {
-      const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+      if (!userId) throw new Error('Active user required');
       const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       const isEditing = Boolean(event.id);
+      if (isEditing && event.id) {
+        const existingEvent = stateRef.current.holidayEvents.find(
+          (h) => h.id === event.id && belongsToOwner(h.user_id, userId)
+        );
+        if (!existingEvent) throw new Error('Holiday event not found');
+      }
       let resolvedId = event.id ?? `hol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       const rowPayload = {
@@ -3742,7 +3770,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const deleteHolidayEvent = useCallback(async (eventId: string): Promise<void> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
+    const existing = stateRef.current.holidayEvents.find(
+      (h) => h.id === eventId && belongsToOwner(h.user_id, userId)
+    );
+    if (!existing) return;
     const opEpoch = authEpochRef.current;
     if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(eventId)) {
       const res = await supabase
@@ -3755,12 +3788,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setState((prev) => ({
       ...prev,
-      holidayEvents: prev.holidayEvents.filter((h) => h.id !== eventId),
+      holidayEvents: prev.holidayEvents.filter(
+        (h) => !(h.id === eventId && belongsToOwner(h.user_id, userId))
+      ),
     }));
   }, []);
 
   const saveLeaveRule = useCallback(async (rule: LeaveCategoryRule): Promise<LeaveCategoryRule> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
+    const existingRule = stateRef.current.leaveRules.find((r) => r.id === rule.id);
+    if (existingRule && !belongsToOwner(existingRule.user_id, userId)) {
+      throw new Error('Leave rule not found');
+    }
     const opEpoch = authEpochRef.current;
     const nowIso = new Date().toISOString();
     const saved: LeaveCategoryRule = {
@@ -3818,7 +3858,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const deleteLeaveRule = useCallback(async (ruleId: string): Promise<void> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
+    const existing = stateRef.current.leaveRules.find(
+      (r) => r.id === ruleId && belongsToOwner(r.user_id, userId)
+    );
+    if (!existing) return;
     const opEpoch = authEpochRef.current;
     if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
       const res = await supabase
@@ -3831,7 +3876,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setState((prev) => ({
       ...prev,
-      leaveRules: prev.leaveRules.filter((r) => r.id !== ruleId),
+      leaveRules: prev.leaveRules.filter(
+        (r) => !(r.id === ruleId && belongsToOwner(r.user_id, userId))
+      ),
     }));
   }, []);
 
@@ -3839,7 +3886,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       adjustment: Omit<LeaveBalanceAdjustment, 'id' | 'user_id'>
     ): Promise<LeaveBalanceAdjustment> => {
-      const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+      const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+      if (!userId) throw new Error('Active user required');
       const opEpoch = authEpochRef.current;
       const nowIso = new Date().toISOString();
       let resolvedId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -3882,7 +3930,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const deleteLeaveAdjustment = useCallback(async (adjustmentId: string): Promise<void> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
+    const existing = stateRef.current.leaveAdjustments.find(
+      (a) => a.id === adjustmentId && belongsToOwner(a.user_id, userId)
+    );
+    if (!existing) return;
     const opEpoch = authEpochRef.current;
     if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured) && isUuid(adjustmentId)) {
       const res = await supabase
@@ -3895,12 +3948,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setState((prev) => ({
       ...prev,
-      leaveAdjustments: prev.leaveAdjustments.filter((a) => a.id !== adjustmentId),
+      leaveAdjustments: prev.leaveAdjustments.filter(
+        (a) => !(a.id === adjustmentId && belongsToOwner(a.user_id, userId))
+      ),
     }));
   }, []);
 
   const updateLeavePolicy = useCallback(async (patch: Partial<LeavePolicySettings>): Promise<void> => {
-    const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
+    const userId = (stateRef.current.user?.id ?? stateRef.current.profile.id ?? '').trim();
+    if (!userId) throw new Error('Active user required');
     const opEpoch = authEpochRef.current;
     const nowIso = new Date().toISOString();
     const normalizeTriState = (v: unknown): boolean | null =>

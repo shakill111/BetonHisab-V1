@@ -9,7 +9,9 @@ import type {
   WageGrade,
   WorkerProfile,
 } from '../types/rmg';
-import { calculateMonthlyPayroll } from './calculations';
+import { aggregateMonthlyLeaveMetrics, calculateMonthlyPayroll } from './calculations';
+import { DEMO_WORKER_ID, sanitizeDemoSnapshot } from './authSessionHelpers';
+import type { PersistedAppState } from './authSessionHelpers';
 import { reconcileAppDataForSettlement } from './finalSettlementEngine';
 import { buildAlternativeHolidayLinks, buildApprovedLeaveDateSet, isWeeklyOffDate } from './fridayDutyEngine';
 import {
@@ -17,12 +19,16 @@ import {
   calculateAuthoritativeEarnedLeave,
   classifyCalendarDay,
   computeAllLeaveBalances,
+  computeCarryForwardPlan,
   computeCarryForwardToNextYear,
   computeLeaveBalanceForRule,
   countEligibleWorkedDaysForEarnedLeave,
+  countLeaveDaysInYear,
   createDefaultLeavePolicySettings,
+  doesLeaveOverlapYear,
   evaluateMaternityEligibility,
   getLeaveRecordDayCount,
+  getLeaveRecordYears,
   resolveEffectiveLeaveRules,
   validateHolidayEvent,
   validateLeaveApplication,
@@ -628,3 +634,486 @@ test('TEST R, S, T: Data isolation, payroll/settlement single-deduction for LWP,
   assert.ok(nov);
   assert.equal(nov!.paidApprovedLeaveDays, 1); // ONLY paid casual leave, NOT unpaid LWP!
 });
+
+test('P5-01: Cross-year leave visibility, year attribution, and no duplication', () => {
+  const crossLeave: LeaveRequest = {
+    id: 'lv-cross-1',
+    user_id: 'user-a',
+    leave_type: 'casual',
+    start_date: '2026-12-31',
+    end_date: '2027-01-02',
+    status: 'approved',
+    reason: 'New year trip',
+    total_days: 3,
+    day_portion: 'full_day',
+  };
+
+  assert.deepEqual(getLeaveRecordYears(crossLeave), [2026, 2027]);
+  assert.equal(doesLeaveOverlapYear(crossLeave, 2025), false);
+  assert.equal(doesLeaveOverlapYear(crossLeave, 2026), true);
+  assert.equal(doesLeaveOverlapYear(crossLeave, 2027), true);
+  assert.equal(doesLeaveOverlapYear(crossLeave, 2028), false);
+  assert.equal(countLeaveDaysInYear(crossLeave, 2026), 1);
+  assert.equal(countLeaveDaysInYear(crossLeave, 2027), 2);
+  assert.equal(countLeaveDaysInYear(crossLeave, 2026) + countLeaveDaysInYear(crossLeave, 2027), 3);
+
+  const policy = createDefaultLeavePolicySettings();
+  const casual2026 = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+  const casual2027 = resolveEffectiveLeaveRules({ year: 2027, policy }).find((r) => r.leave_type === 'casual')!;
+
+  const bal2026 = computeLeaveBalanceForRule({ rule: casual2026, year: 2026, leaves: [crossLeave], adjustments: [], ownerUserId: 'user-a' });
+  const bal2027 = computeLeaveBalanceForRule({ rule: casual2027, year: 2027, leaves: [crossLeave], adjustments: [], ownerUserId: 'user-a' });
+
+  assert.equal(bal2026.used_leave, 1);
+  assert.equal(bal2026.remaining_balance, 9);
+  assert.equal(bal2027.used_leave, 2);
+  assert.equal(bal2027.remaining_balance, 8);
+});
+
+test('P5-02: Overlapping pending leave deduplication and incremental reservation against active dates', () => {
+  const policy = createDefaultLeavePolicySettings();
+  const casualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+
+  const leaves: LeaveRequest[] = [
+    // Two overlapping full-day pending requests covering Jun 1-3 total (not 4 days)
+    { id: 'p1', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-01', end_date: '2026-06-02', status: 'pending', reason: 'r1' },
+    { id: 'p2', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-02', end_date: '2026-06-03', status: 'pending', reason: 'r2' },
+    // Duplicate identical pending request
+    { id: 'p3', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-01', end_date: '2026-06-02', status: 'pending', reason: 'r3' },
+    // Complementary first_half + second_half pending on Jun 10 = 1.0
+    { id: 'p4', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-10', end_date: '2026-06-10', day_portion: 'first_half', status: 'pending', reason: 'am' },
+    { id: 'p5', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-10', end_date: '2026-06-10', day_portion: 'second_half', status: 'pending', reason: 'pm' },
+    // Duplicate identical first_half pending on Jun 11 = 0.5 (NOT 1.0)
+    { id: 'p6', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-11', end_date: '2026-06-11', day_portion: 'first_half', status: 'pending', reason: 'am1' },
+    { id: 'p7', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-11', end_date: '2026-06-11', day_portion: 'first_half', status: 'pending', reason: 'am2' },
+    // Active approved leave overlapping Jun 03 and first_half of Jun 11
+    { id: 'a1', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-03', end_date: '2026-06-03', status: 'approved', reason: 'active' },
+    { id: 'a2', user_id: 'user-a', leave_type: 'casual', start_date: '2026-06-11', end_date: '2026-06-11', day_portion: 'first_half', status: 'taken', reason: 'active am' },
+  ];
+
+  // Expected pending unique occupancy: Jun 1,2,3 (3) + Jun 10 (1) + Jun 11 first_half (0.5) = 4.5
+  // Expected active unique occupancy: Jun 3 (1) + Jun 11 first_half (0.5) = 1.5
+  // Expected incremental reserved pending: Jun 1,2 (2) + Jun 10 (1) = 3.0
+  const reserved = computeLeaveBalanceForRule({
+    rule: casualRule,
+    year: 2026,
+    leaves,
+    adjustments: [],
+    reservePendingBalance: true,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(reserved.pending_leave, 4.5);
+  assert.equal(reserved.used_leave, 1.5);
+  assert.equal(reserved.reserved_pending_leave, 3);
+  assert.equal(reserved.remaining_balance, 5.5); // 10 - 1.5 - 3
+
+  const unreserved = computeLeaveBalanceForRule({
+    rule: casualRule,
+    year: 2026,
+    leaves,
+    adjustments: [],
+    reservePendingBalance: false,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(unreserved.reserved_pending_leave, 0);
+  assert.equal(unreserved.remaining_balance, 8.5); // 10 - 1.5
+});
+
+test('P5-02b: Cross-year pending requests attribute per year', () => {
+  const policy = createDefaultLeavePolicySettings();
+  const casualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+  const pendingCross: LeaveRequest = {
+    id: 'px1',
+    user_id: 'user-a',
+    leave_type: 'casual',
+    start_date: '2026-12-30',
+    end_date: '2027-01-02',
+    status: 'pending',
+    reason: 'Cross year pending',
+  };
+  const b26 = computeLeaveBalanceForRule({ rule: casualRule, year: 2026, leaves: [pendingCross], adjustments: [], reservePendingBalance: true, ownerUserId: 'user-a' });
+  const b27 = computeLeaveBalanceForRule({ rule: casualRule, year: 2027, leaves: [pendingCross], adjustments: [], reservePendingBalance: true, ownerUserId: 'user-a' });
+  assert.equal(b26.pending_leave, 2);
+  assert.equal(b26.remaining_balance, 8);
+  assert.equal(b27.pending_leave, 2);
+  assert.equal(b27.remaining_balance, 8);
+});
+
+test('P5-03 & P5-04: Sec. 117(7) refused leave protection preserved in balances, encashment, and idempotent carry-forward', () => {
+  const policy = createDefaultLeavePolicySettings();
+  const annualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'annual')!;
+  const casualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+
+  const adjs2026: LeaveBalanceAdjustment[] = [
+    { id: 'op', user_id: 'user-a', leave_type: 'annual', leave_year: 2026, adjustment_type: 'opening_balance', days: 45, reason: 'Prior balance', effective_date: '2026-01-01' },
+    { id: 'ref', user_id: 'user-a', leave_type: 'annual', leave_year: 2026, adjustment_type: 'refused_leave_adjustment', days: 12, reason: 'BLA Sec 117(7)', effective_date: '2026-06-01' },
+    { id: 'enc', user_id: 'user-a', leave_type: 'annual', leave_year: 2026, adjustment_type: 'encashment', days: 3, reason: 'Encashed', effective_date: '2026-08-01' },
+  ];
+
+  // Ordinary: 45 - 3 = 42, capped at 40. Protected refused: 12. Total remaining = 52!
+  const snap2026 = computeLeaveBalanceForRule({
+    rule: annualRule,
+    year: 2026,
+    leaves: [],
+    adjustments: adjs2026,
+    eligibleWorkedDaysForYear: 0,
+    joinDate: '2022-01-01',
+    asOfDate: '2026-12-31',
+    ownerUserId: 'user-a',
+  });
+  assert.equal(snap2026.ordinary_remaining_balance, 40);
+  assert.equal(snap2026.refused_leave_protected, 12);
+  assert.equal(snap2026.remaining_balance, 52);
+  assert.equal(snap2026.capped_at_limit, true);
+  assert.equal(snap2026.effective_cap_with_refused, 52);
+
+  // Carry-forward preserves all 12 refused days on top of 40 ordinary cap = 52
+  assert.equal(computeCarryForwardToNextYear({ rule: annualRule, fromYearSnapshot: snap2026 }), 52);
+
+  // Casual leave does not allow carry-forward
+  const casualSnap = computeLeaveBalanceForRule({ rule: casualRule, year: 2026, leaves: [], adjustments: [], ownerUserId: 'user-a' });
+  assert.equal(computeCarryForwardToNextYear({ rule: casualRule, fromYearSnapshot: casualSnap }), 0);
+  assert.equal(computeCarryForwardPlan({ rule: casualRule, fromYearSnapshot: casualSnap, existingAdjustments: [], ownerUserId: 'user-a' }).eligible, false);
+
+  // Carry-forward plan is idempotent and prevents double-crediting
+  const plan1 = computeCarryForwardPlan({ rule: annualRule, fromYearSnapshot: snap2026, existingAdjustments: adjs2026, ownerUserId: 'user-a' });
+  assert.equal(plan1.ordinaryCarryForward, 40);
+  assert.equal(plan1.refusedLeaveProtected, 12);
+  assert.equal(plan1.totalCarryForward, 52);
+  assert.equal(plan1.deltaCarryForward, 40);
+  assert.equal(plan1.deltaRefusedLeave, 12);
+  assert.equal(plan1.alreadyCarriedForward, false);
+
+  const afterApply: LeaveBalanceAdjustment[] = [
+    ...adjs2026,
+    { id: 'cf27', user_id: 'user-a', leave_type: 'annual', leave_year: 2027, adjustment_type: 'carry_forward', days: 40, reason: 'CF', effective_date: '2027-01-01' },
+    { id: 'ref27', user_id: 'user-a', leave_type: 'annual', leave_year: 2027, adjustment_type: 'refused_leave_adjustment', days: 12, reason: 'Refused CF', effective_date: '2027-01-01' },
+  ];
+  const plan2 = computeCarryForwardPlan({ rule: annualRule, fromYearSnapshot: snap2026, existingAdjustments: afterApply, ownerUserId: 'user-a' });
+  assert.equal(plan2.deltaCarryForward, 0);
+  assert.equal(plan2.deltaRefusedLeave, 0);
+  assert.equal(plan2.alreadyCarriedForward, true);
+
+  // per_service_period also protects refused leave beyond max_accumulation
+  const serviceRule = {
+    ...annualRule,
+    id: 'custom-service',
+    leave_type: 'custom' as const,
+    source_type: 'company_policy' as const,
+    accrual_method: 'per_service_period' as const,
+    accrual_rate: 1,
+    max_accumulation: 10,
+  };
+  const serviceSnap = computeLeaveBalanceForRule({
+    rule: serviceRule,
+    year: 2026,
+    leaves: [],
+    adjustments: [
+      { id: 'sr', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'custom-service', leave_year: 2026, adjustment_type: 'refused_leave_adjustment', days: 4, reason: 'refused', effective_date: '2026-07-01' },
+    ],
+    joinDate: '2024-01-01',
+    asOfDate: '2026-12-31',
+    ownerUserId: 'user-a',
+  });
+  assert.equal(serviceSnap.ordinary_remaining_balance, 10);
+  assert.equal(serviceSnap.refused_leave_protected, 4);
+  assert.equal(serviceSnap.remaining_balance, 14);
+});
+
+test('P5-05: Duplicate identical half-days never double-count in leave engine OR payroll, and contradictory total_days is sanitized', () => {
+  assert.equal(getLeaveRecordDayCount({ start_date: '2026-07-10', end_date: '2026-07-10', day_portion: 'first_half', total_days: 3 }), 0.5);
+  assert.equal(getLeaveRecordDayCount({ start_date: '2026-07-10', end_date: '2026-07-11', day_portion: 'full_day', total_days: 9 }), 2);
+
+  const dupHalfLeaves: LeaveRequest[] = [
+    { id: 'h1', user_id: 'user-a', leave_type: 'casual', start_date: '2026-07-10', end_date: '2026-07-10', day_portion: 'first_half', status: 'approved', reason: 'am1' },
+    { id: 'h2', user_id: 'user-a', leave_type: 'casual', start_date: '2026-07-10', end_date: '2026-07-10', day_portion: 'first_half', status: 'taken', reason: 'am2' },
+    { id: 'h3', user_id: 'user-a', leave_type: 'casual', start_date: '2026-07-12', end_date: '2026-07-12', day_portion: 'second_half', status: 'approved', reason: 'pm1' },
+    { id: 'h4', user_id: 'user-a', leave_type: 'casual', start_date: '2026-07-12', end_date: '2026-07-12', day_portion: 'second_half', status: 'approved', reason: 'pm2' },
+  ];
+  const metrics = aggregateMonthlyLeaveMetrics({
+    leaves: dupHalfLeaves,
+    userId: 'user-a',
+    monthYear: '2026-07',
+    absentDateSet: new Set(),
+  });
+  assert.equal(metrics.paidLeaveDays, 1); // 0.5 + 0.5, NOT 2.0!
+
+  const policy = createDefaultLeavePolicySettings();
+  const casualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+  const bal = computeLeaveBalanceForRule({ rule: casualRule, year: 2026, leaves: dupHalfLeaves, adjustments: [], ownerUserId: 'user-a' });
+  assert.equal(bal.used_leave, 1);
+});
+
+test('P5-06 & P5-07: Custom categories, custom annual override, validation overlap/pending warning/custom edit credit, and future attendance exclusion', () => {
+  const customA = {
+    ...resolveEffectiveLeaveRules({ year: 2026, policy: createDefaultLeavePolicySettings() })[0],
+    id: 'cust-a',
+    leave_type: 'custom' as const,
+    label_en: 'Study Leave',
+    label_bn: 'শিক্ষা ছুটি',
+    source_type: 'company_policy' as const,
+    annual_entitlement: 5,
+    max_accumulation: 5,
+  };
+  const customB = {
+    ...customA,
+    id: 'cust-b',
+    label_en: 'Bereavement',
+    label_bn: 'শোক ছুটি',
+    annual_entitlement: 3,
+    max_accumulation: 3,
+  };
+  const customAnnualOverride = {
+    ...resolveEffectiveLeaveRules({ year: 2026, policy: createDefaultLeavePolicySettings() }).find((r) => r.leave_type === 'annual')!,
+    id: 'custom-annual-override',
+    source_type: 'company_policy' as const,
+    accrual_method: 'per_workday' as const,
+    accrual_rate: 10,
+    max_accumulation: 100,
+    min_service_months: 0,
+  };
+
+  const att: AttendanceRecord[] = Array.from({ length: 20 }, (_, i) => ({
+    id: `att-${i}`,
+    user_id: 'user-a',
+    date: `2026-01-${String(i + 1).padStart(2, '0')}`,
+    status: 'present' as const,
+    note: '',
+    is_holiday_adjustment: false,
+  }));
+  // Future attendance record (should be excluded when asOfDate = 2026-01-20)
+  att.push({ id: 'att-fut', user_id: 'user-a', date: '2027-02-01', status: 'present', note: '', is_holiday_adjustment: false });
+
+  const balances = computeAllLeaveBalances({
+    rules: [customA, customB, customAnnualOverride],
+    year: 2026,
+    leaves: [
+      { id: 'la', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-a', start_date: '2026-03-01', end_date: '2026-03-04', status: 'pending', reason: 'exam' },
+      { id: 'lb', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-b', start_date: '2026-04-01', end_date: '2026-04-01', status: 'approved', reason: 'family' },
+    ],
+    adjustments: [],
+    attendance: att,
+    policy: { ...createDefaultLeavePolicySettings(), reserve_pending_balance: true, earned_leave_divisor: 18, earned_leave_divisor_is_custom: true },
+    joinDate: '2024-01-01',
+    asOfDate: '2026-01-20',
+    ownerUserId: 'user-a',
+  });
+
+  const ba = balances.find((b) => b.custom_category_id === 'cust-a')!;
+  const bb = balances.find((b) => b.custom_category_id === 'cust-b')!;
+  const bann = balances.find((b) => b.rule_id === 'custom-annual-override')!;
+  assert.equal(ba.remaining_balance, 1); // 5 - 4 pending reserved
+  assert.equal(bb.remaining_balance, 2); // 3 - 1 approved (completely independent)
+  assert.equal(bann.accrued_leave, 1); // 17 non-Friday worked days / 10 (company_policy NOT overridden by statutory 1:18 which would yield 0!)
+
+  // Editing cust-a pending leave from 4 days to 5 days credits back its prior 4 days (1 + 4 = 5 -> NO warning!)
+  const editOk = validateLeaveApplication({
+    editingId: 'la',
+    leaveType: 'custom',
+    customCategoryId: 'cust-a',
+    startDate: '2026-03-01',
+    endDate: '2026-03-05',
+    dayPortion: 'full_day',
+    status: 'pending',
+    reason: 'updated exam',
+    rules: [customA, customB],
+    balances,
+    existingLeaves: [
+      { id: 'la', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-a', start_date: '2026-03-01', end_date: '2026-03-04', status: 'pending', reason: 'exam' },
+    ],
+    attendance: [],
+    reservePendingBalance: true,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(editOk.valid, true);
+  assert.equal(editOk.warnings.includes('insufficient_balance'), false);
+
+  // Pending new leave exceeding remaining balance warns when reservePendingBalance=true
+  const warnPending = validateLeaveApplication({
+    leaveType: 'custom',
+    customCategoryId: 'cust-a',
+    startDate: '2026-05-01',
+    endDate: '2026-05-02',
+    dayPortion: 'full_day',
+    status: 'pending',
+    reason: 'extra',
+    rules: [customA, customB],
+    balances,
+    existingLeaves: [
+      { id: 'la', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-a', start_date: '2026-03-01', end_date: '2026-03-04', status: 'pending', reason: 'exam' },
+    ],
+    attendance: [],
+    reservePendingBalance: true,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(warnPending.valid, true);
+  assert.equal(warnPending.warnings.includes('insufficient_balance'), true);
+
+  // allow_intentional_overlap false blocks, true warns
+  const blockedOverlap = validateLeaveApplication({
+    leaveType: 'custom',
+    customCategoryId: 'cust-b',
+    startDate: '2026-03-02',
+    endDate: '2026-03-02',
+    dayPortion: 'full_day',
+    status: 'approved',
+    reason: 'overlap',
+    rules: [customA, customB],
+    balances,
+    existingLeaves: [
+      { id: 'la', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-a', start_date: '2026-03-01', end_date: '2026-03-04', status: 'pending', reason: 'exam' },
+    ],
+    attendance: [],
+    allowIntentionalOverlap: false,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(blockedOverlap.valid, false);
+  assert.ok(blockedOverlap.errors.includes('overlapping_leave'));
+
+  const allowedOverlap = validateLeaveApplication({
+    leaveType: 'custom',
+    customCategoryId: 'cust-b',
+    startDate: '2026-03-02',
+    endDate: '2026-03-02',
+    dayPortion: 'full_day',
+    status: 'approved',
+    reason: 'overlap',
+    rules: [customA, customB],
+    balances,
+    existingLeaves: [
+      { id: 'la', user_id: 'user-a', leave_type: 'custom', custom_category_id: 'cust-a', start_date: '2026-03-01', end_date: '2026-03-04', status: 'pending', reason: 'exam' },
+    ],
+    attendance: [],
+    allowIntentionalOverlap: true,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(allowedOverlap.valid, true);
+  assert.ok(allowedOverlap.warnings.includes('overlapping_leave'));
+});
+
+test('P5-09 & P5-10: All 7 leave statuses, reactivation clears cancelled metadata, strict owner isolation, Demo policy normalization', () => {
+  const policy = createDefaultLeavePolicySettings();
+  const casualRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+
+  const statuses: LeaveRequest[] = [
+    { id: 's1', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-01', end_date: '2026-01-01', status: 'draft', reason: 'd' },
+    { id: 's2', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-02', end_date: '2026-01-02', status: 'pending', reason: 'p' },
+    { id: 's3', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-03', end_date: '2026-01-03', status: 'approved', reason: 'a' },
+    { id: 's4', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-04', end_date: '2026-01-04', status: 'rejected', reason: 'r' },
+    { id: 's5', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-05', end_date: '2026-01-05', status: 'cancelled', reason: 'c' },
+    { id: 's6', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-06', end_date: '2026-01-06', status: 'taken', reason: 't' },
+    { id: 's7', user_id: 'user-a', leave_type: 'casual', start_date: '2026-01-07', end_date: '2026-01-07', status: 'partially_taken', reason: 'pt' },
+    // Foreign, blank, malformed owner rows must be strictly excluded
+    { id: 'f1', user_id: 'user-b', leave_type: 'casual', start_date: '2026-02-01', end_date: '2026-02-05', status: 'approved', reason: 'foreign' },
+    { id: 'f2', user_id: '', leave_type: 'casual', start_date: '2026-02-06', end_date: '2026-02-08', status: 'approved', reason: 'blank' },
+    { id: 'f3', user_id: '   ', leave_type: 'casual', start_date: '2026-02-09', end_date: '2026-02-10', status: 'approved', reason: 'whitespace' },
+  ];
+
+  const bal = computeLeaveBalanceForRule({
+    rule: casualRule,
+    year: 2026,
+    leaves: statuses,
+    adjustments: [],
+    reservePendingBalance: false,
+    ownerUserId: 'user-a',
+  });
+  assert.equal(bal.used_leave, 3); // approved + taken + partially_taken ONLY
+  assert.equal(bal.pending_leave, 1);
+  assert.equal(bal.rejected_leave, 1);
+  assert.equal(bal.cancelled_leave, 1);
+  assert.equal(bal.remaining_balance, 7);
+
+  // Reactivating a cancelled leave clears active cancelled_at/cancelled_reason while preserving history
+  const cancelled = applyLeaveStatusTransition({
+    record: statuses[0],
+    nextStatus: 'cancelled',
+    note: 'Mistake',
+    nowIso: '2026-01-01T10:00:00.000Z',
+  });
+  assert.equal(cancelled.cancelled_at, '2026-01-01T10:00:00.000Z');
+  assert.equal(cancelled.cancelled_reason, 'Mistake');
+
+  const reactivated = applyLeaveStatusTransition({
+    record: cancelled,
+    nextStatus: 'approved',
+    note: 'Restored',
+    nowIso: '2026-01-02T10:00:00.000Z',
+  });
+  assert.equal(reactivated.status, 'approved');
+  assert.equal(reactivated.cancelled_at, null);
+  assert.equal(reactivated.cancelled_reason, '');
+  assert.equal(reactivated.status_history?.length, 2);
+  assert.equal(reactivated.status_history?.[0].status, 'cancelled');
+  assert.equal(reactivated.status_history?.[1].status, 'approved');
+
+  // Demo Mode hydration normalizes leavePolicy safely and drops foreign records
+  const demoBase: PersistedAppState = {
+    user: { id: DEMO_WORKER_ID, email: 'demo@example.com', role: 'worker', language_pref: 'en', public_user_id: null },
+    hasCompletedProfile: true,
+    registeredAccounts: [],
+    profile: { ...sampleProfile, id: DEMO_WORKER_ID },
+    attendance: [],
+    overtime: [],
+    leaves: [],
+    holidayEvents: [],
+    leaveRules: [],
+    leaveAdjustments: [],
+    leavePolicy: createDefaultLeavePolicySettings(),
+    paySlips: [],
+    companies: [],
+    grades: [sampleGrade],
+    helplines: [],
+    ads: [],
+    notifications: [],
+    dismissedNotificationIds: [],
+    readGlobalNotificationIds: [],
+    notificationPrefs: {
+      pushEnabled: false,
+      dailyLogReminder: false,
+      paydayAlert: false,
+      holidayCompAlert: false,
+    },
+    reminderTracker: {
+      lastDailyReminderDate: null,
+      lastSalaryReminderMonth: null,
+    },
+    holidayCompensationTarget: 0,
+  };
+  const hydrated = sanitizeDemoSnapshot(
+    {
+      ...demoBase,
+      leavePolicy: {
+        establishment_type: 'factory',
+        weekly_off_day: 5,
+        earned_leave_divisor: 18,
+        earned_leave_max_cap: 40,
+        maternity_entitlement_days: 120,
+        festival_holiday_entitlement_days: 13,
+        reserve_pending_balance: false,
+        allow_intentional_overlap: false,
+      },
+      leaves: [{ id: 'foreign-demo', user_id: 'other-uuid', leave_type: 'casual', start_date: '2026-01-01', end_date: '2026-01-01', status: 'approved', reason: 'no' }],
+    },
+    demoBase,
+    'en',
+    '2026-12',
+    '2026-12-22'
+  );
+  assert.equal(hydrated.leaves.length, 0);
+  assert.equal(hydrated.leavePolicy.worker_age_category, 'adult');
+  assert.equal(hydrated.leavePolicy.earned_leave_divisor_is_custom, undefined);
+});
+
+test('P5-Historical effective rules remain stable when newer rules are introduced', () => {
+  const policy = createDefaultLeavePolicySettings();
+  const baseRule = resolveEffectiveLeaveRules({ year: 2026, policy }).find((r) => r.leave_type === 'casual')!;
+  const rules = [
+    { ...baseRule, id: 'old-cl', annual_entitlement: 10, effective_from: '2024-01-01', effective_to: '2025-12-31' },
+    { ...baseRule, id: 'new-cl', annual_entitlement: 12, effective_from: '2026-01-01', effective_to: null },
+  ];
+  const r2025 = resolveEffectiveLeaveRules({ year: 2025, policy, customRules: rules, referenceDateIso: '2025-12-31' }).find((r) => r.leave_type === 'casual')!;
+  const r2026 = resolveEffectiveLeaveRules({ year: 2026, policy, customRules: rules, referenceDateIso: '2026-12-31' }).find((r) => r.leave_type === 'casual')!;
+  assert.equal(r2025.annual_entitlement, 10);
+  assert.equal(r2026.annual_entitlement, 12);
+});
+

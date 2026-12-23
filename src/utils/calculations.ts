@@ -18,8 +18,11 @@ import {
 export { belongsToOwner };
 import {
   ACTIVE_LEAVE_STATUSES,
+  addLeaveDayOccupancy,
   countFestivalHolidayDutiesInMonth,
+  createLeaveDayOccupancyMap,
   expandLeaveDates,
+  getLeaveDayOccupancyWeight,
 } from './leaveHolidayEngine';
 
 export const RMG_MONTHLY_OT_DIVISOR = 208; // 26 working days * 8 hours/day (Bangladesh Labour Act Sec. 108 & Labour Rules 2015 Rule 102)
@@ -266,41 +269,38 @@ export function aggregateMonthlyLeaveMetrics(params: {
   unpaidLeaveDays: number;
 } {
   const { leaves, userId, monthYear, absentDateSet } = params;
-  const paidByDate = new Map<string, number>();
-  const unpaidByDate = new Map<string, number>();
+  const paidOccByDate = createLeaveDayOccupancyMap();
+  const unpaidOccByDate = createLeaveDayOccupancyMap();
 
   for (const lv of leaves) {
     if (!belongsToOwner(lv.user_id, userId)) continue;
     if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
     const dates = expandLeaveDates(lv);
-    const isHalfDay =
-      dates.length === 1 && (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
-    const weight = isHalfDay ? 0.5 : 1;
+    const isSingleDay = dates.length === 1;
     for (const d of dates) {
       if (!d.startsWith(monthYear)) continue;
       if (lv.leave_type === 'unpaid') {
         if (!absentDateSet.has(d)) {
-          const prev = unpaidByDate.get(d) ?? 0;
-          unpaidByDate.set(d, Math.min(1, roundCurrency(prev + weight)));
+          addLeaveDayOccupancy(unpaidOccByDate, d, lv.day_portion, isSingleDay);
         }
       } else {
-        const prev = paidByDate.get(d) ?? 0;
-        paidByDate.set(d, Math.min(1, roundCurrency(prev + weight)));
+        addLeaveDayOccupancy(paidOccByDate, d, lv.day_portion, isSingleDay);
       }
     }
   }
 
   let paidLeaveDays = 0;
-  for (const w of paidByDate.values()) {
-    paidLeaveDays += w;
+  for (const occ of paidOccByDate.values()) {
+    paidLeaveDays += getLeaveDayOccupancyWeight(occ);
   }
 
   // Never double-count paid + unpaid weight above 1.0 on the same calendar date
   let unpaidLeaveDays = 0;
-  for (const [d, w] of unpaidByDate.entries()) {
-    const paidW = paidByDate.get(d) ?? 0;
+  for (const [d, unpaidOcc] of unpaidOccByDate.entries()) {
+    const paidW = getLeaveDayOccupancyWeight(paidOccByDate.get(d));
+    const unpaidW = getLeaveDayOccupancyWeight(unpaidOcc);
     const allowedUnpaid = Math.max(0, roundCurrency(1 - paidW));
-    unpaidLeaveDays += Math.min(w, allowedUnpaid);
+    unpaidLeaveDays += Math.min(unpaidW, allowedUnpaid);
   }
 
   return {

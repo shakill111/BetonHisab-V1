@@ -647,7 +647,19 @@
     "accrual_per_workday": "Per Workday",
     "accrual_per_service_period": "Per Service Period",
     "accrual_manual": "Manual",
-    "accrual_company_defined": "Company Defined"
+    "accrual_company_defined": "Company Defined",
+    "crossYearDaysLabel": "{{daysInYear}}d in {{year}} · {{totalDays}}d total",
+    "refusedProtectedBadge": "Sec. 117(7) protected: {{days}}d",
+    "reservedPendingBadge": "Reserved pending: {{days}}d",
+    "carryForwardTitle": "Carry Forward to {{nextYear}}",
+    "carryForwardHint": "Manually record eligible year-end balance and Sec. 117(7) protected refused leave into the next year ledger. Already-recorded amounts are never double-credited.",
+    "carryForwardApplyBtn": "Carry Forward",
+    "carryForwardAlreadyDone": "Already carried forward",
+    "carryForwardNoneEligible": "No eligible carry-forward balance for {{year}}.",
+    "carryForwardAppliedToast": "Carry-forward recorded for {{nextYear}}.",
+    "carryForwardOrdinaryLabel": "Ordinary",
+    "carryForwardRefusedLabel": "Refused Sec. 117(7)",
+    "carryForwardPendingAdd": "To add: +{{days}}d"
   },
   "holidayComp": {
     "title": "Holiday Adjustments",

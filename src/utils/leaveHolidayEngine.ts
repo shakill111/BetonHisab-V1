@@ -546,18 +546,103 @@ export function isConfiguredWeeklyOffDate(
  * Returns the effective day count of a leave record, honoring half-day / partial-day selections.
  */
 export function getLeaveRecordDayCount(lv: Pick<LeaveRequest, 'start_date' | 'end_date' | 'day_portion' | 'total_days'>): number {
-  if (typeof lv.total_days === 'number' && Number.isFinite(lv.total_days) && lv.total_days > 0) {
-    return Math.round(lv.total_days * 100) / 100;
-  }
   const inclusive = countInclusiveDays(lv.start_date, lv.end_date);
   if (inclusive <= 0) return 0;
-  if (
+  const isHalf =
     inclusive === 1 &&
-    (lv.day_portion === 'first_half' || lv.day_portion === 'second_half')
-  ) {
+    (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
+  if (isHalf) {
     return 0.5;
   }
+  if (typeof lv.total_days === 'number' && Number.isFinite(lv.total_days) && lv.total_days > 0) {
+    if (lv.total_days <= inclusive) {
+      return Math.round(lv.total_days * 100) / 100;
+    }
+  }
   return inclusive;
+}
+
+/**
+ * Per-date half-day occupancy tracker so duplicate identical half-days (e.g., two `first_half`
+ * entries on the same date) never sum to 1.0, while complementary `first_half` + `second_half`
+ * properly occupy 1.0 day.
+ */
+export interface LeaveDayOccupancy {
+  full: boolean;
+  firstHalf: boolean;
+  secondHalf: boolean;
+}
+
+export function createLeaveDayOccupancyMap(): Map<string, LeaveDayOccupancy> {
+  return new Map<string, LeaveDayOccupancy>();
+}
+
+export function getLeaveDayOccupancyWeight(occ?: LeaveDayOccupancy | null): number {
+  if (!occ) return 0;
+  if (occ.full || (occ.firstHalf && occ.secondHalf)) return 1;
+  if (occ.firstHalf || occ.secondHalf) return 0.5;
+  return 0;
+}
+
+export function addLeaveDayOccupancy(
+  map: Map<string, LeaveDayOccupancy>,
+  isoDate: string,
+  portion: LeaveDayPortion | undefined,
+  isSingleDayLeave: boolean
+): void {
+  const existing = map.get(isoDate) ?? { full: false, firstHalf: false, secondHalf: false };
+  const isHalf = isSingleDayLeave && (portion === 'first_half' || portion === 'second_half');
+  if (isHalf) {
+    if (portion === 'first_half') {
+      existing.firstHalf = true;
+    } else {
+      existing.secondHalf = true;
+    }
+    if (existing.firstHalf && existing.secondHalf) {
+      existing.full = true;
+    }
+  } else {
+    existing.full = true;
+    existing.firstHalf = true;
+    existing.secondHalf = true;
+  }
+  map.set(isoDate, existing);
+}
+
+export function sumLeaveDayOccupancy(map: ReadonlyMap<string, LeaveDayOccupancy>): number {
+  let total = 0;
+  for (const occ of map.values()) {
+    total += getLeaveDayOccupancyWeight(occ);
+  }
+  return round2(total);
+}
+
+/**
+ * Returns the incremental day weight occupied by `candidateMap` that is NOT already occupied
+ * by `baseMap` on the same calendar dates/portions.
+ */
+export function countIncrementalOccupancyWeight(
+  candidateMap: ReadonlyMap<string, LeaveDayOccupancy>,
+  baseMap: ReadonlyMap<string, LeaveDayOccupancy>
+): number {
+  let incremental = 0;
+  for (const [isoDate, cand] of candidateMap.entries()) {
+    const base = baseMap.get(isoDate);
+    if (!base) {
+      incremental += getLeaveDayOccupancyWeight(cand);
+      continue;
+    }
+    const merged: LeaveDayOccupancy = {
+      full: base.full || cand.full || (base.firstHalf && cand.secondHalf) || (base.secondHalf && cand.firstHalf),
+      firstHalf: base.firstHalf || cand.firstHalf,
+      secondHalf: base.secondHalf || cand.secondHalf,
+    };
+    const delta = getLeaveDayOccupancyWeight(merged) - getLeaveDayOccupancyWeight(base);
+    if (delta > 0) {
+      incremental += delta;
+    }
+  }
+  return round2(incremental);
 }
 
 /**
@@ -586,6 +671,41 @@ export function getLeaveRecordYear(lv: Pick<LeaveRequest, 'start_date' | 'leave_
   }
   const parts = parseIsoDateParts(lv.start_date);
   return parts?.year ?? new Date().getFullYear();
+}
+
+/**
+ * Returns all calendar years spanned by a leave record's actual [start_date .. end_date] dates.
+ * Falls back to `getLeaveRecordYear(lv)` only when dates cannot be parsed.
+ */
+export function getLeaveRecordYears(
+  lv: Pick<LeaveRequest, 'start_date' | 'end_date' | 'leave_year'>
+): number[] {
+  const start = parseIsoDateParts(lv.start_date);
+  const end = parseIsoDateParts(lv.end_date);
+  if (start && end && compareIsoDates(lv.end_date, lv.start_date) >= 0) {
+    const years: number[] = [];
+    for (let y = start.year; y <= end.year; y += 1) {
+      years.push(y);
+    }
+    return years;
+  }
+  return [getLeaveRecordYear(lv)];
+}
+
+export function doesLeaveOverlapYear(
+  lv: Pick<LeaveRequest, 'start_date' | 'end_date' | 'leave_year'>,
+  year: number
+): boolean {
+  const yearStart = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
+  if (isValidIsoDateString(lv.start_date) && isValidIsoDateString(lv.end_date) && compareIsoDates(lv.end_date, lv.start_date) >= 0) {
+    return compareIsoDates(lv.start_date, yearEnd) <= 0 && compareIsoDates(lv.end_date, yearStart) >= 0;
+  }
+  return getLeaveRecordYear(lv) === year;
+}
+
+export function countLeaveDaysInYear(lv: LeaveRequest, year: number): number {
+  return countLeaveDaysInRange(lv, `${year}-01-01`, `${year}-12-31`);
 }
 
 export function isRuleEffectiveForDate(rule: LeaveCategoryRule, referenceDateIso: string): boolean {
@@ -1134,7 +1254,8 @@ export function computeLeaveBalanceForRule(params: {
   let approvedDays = 0;
   let rejectedDays = 0;
   let cancelledDays = 0;
-  const activeWeightByDate = new Map<string, number>();
+  const activeOccupancyByDate = createLeaveDayOccupancyMap();
+  const pendingOccupancyByDate = createLeaveDayOccupancyMap();
 
   for (const lv of leaves) {
     if (!belongsToOwner(lv.user_id, ownerUserId)) continue;
@@ -1147,20 +1268,22 @@ export function computeLeaveBalanceForRule(params: {
       case 'taken':
       case 'partially_taken': {
         const dates = expandLeaveDates(lv);
-        const isHalf =
-          dates.length === 1 &&
-          (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
-        const weight = isHalf ? 0.5 : 1;
+        const isSingleDay = dates.length === 1;
         for (const d of dates) {
           if (compareIsoDates(d, yearStart) < 0 || compareIsoDates(d, yearEnd) > 0) continue;
-          const prev = activeWeightByDate.get(d) ?? 0;
-          activeWeightByDate.set(d, Math.min(1, Math.round((prev + weight) * 100) / 100));
+          addLeaveDayOccupancy(activeOccupancyByDate, d, lv.day_portion, isSingleDay);
         }
         break;
       }
-      case 'pending':
-        pendingDays += daysInYear;
+      case 'pending': {
+        const dates = expandLeaveDates(lv);
+        const isSingleDay = dates.length === 1;
+        for (const d of dates) {
+          if (compareIsoDates(d, yearStart) < 0 || compareIsoDates(d, yearEnd) > 0) continue;
+          addLeaveDayOccupancy(pendingOccupancyByDate, d, lv.day_portion, isSingleDay);
+        }
         break;
+      }
       case 'rejected':
         rejectedDays += daysInYear;
         break;
@@ -1173,12 +1296,14 @@ export function computeLeaveBalanceForRule(params: {
     }
   }
 
-  for (const w of activeWeightByDate.values()) {
-    approvedDays += w;
-    usedDays += w;
-  }
-  approvedDays = Math.round(approvedDays * 100) / 100;
-  usedDays = Math.round(usedDays * 100) / 100;
+  approvedDays = sumLeaveDayOccupancy(activeOccupancyByDate);
+  usedDays = approvedDays;
+  pendingDays = sumLeaveDayOccupancy(pendingOccupancyByDate);
+  const reservedPendingDays = reservePendingBalance
+    ? countIncrementalOccupancyWeight(pendingOccupancyByDate, activeOccupancyByDate)
+    : 0;
+  rejectedDays = round2(rejectedDays);
+  cancelledDays = round2(cancelledDays);
 
   let openingBalance = 0;
   let carryForward = 0;
@@ -1223,6 +1348,10 @@ export function computeLeaveBalanceForRule(params: {
   let annualEntitlement = rule.annual_entitlement;
   let cappedAtLimit = false;
   let remainingBalance = 0;
+  let ordinaryRemainingBalance = 0;
+  let ordinaryCap: number | null = rule.max_accumulation > 0 ? rule.max_accumulation : null;
+  let effectiveCapWithRefused: number | null =
+    ordinaryCap !== null ? round2(ordinaryCap + refusedAdjustment) : null;
 
   if (rule.accrual_method === 'per_workday') {
     const resolvedCap =
@@ -1242,7 +1371,7 @@ export function computeLeaveBalanceForRule(params: {
       carryForwardDays: carryForward,
       manualAdjustments: manualAdjustment,
       refusedLeaveAdjustments: refusedAdjustment,
-      usedDays: usedDays + (reservePendingBalance ? pendingDays : 0),
+      usedDays: usedDays + reservedPendingDays,
       encashedDays: encashment,
       encashmentEligible: rule.encashment_eligible,
       ...(segmentedAccrual
@@ -1256,6 +1385,9 @@ export function computeLeaveBalanceForRule(params: {
     annualEntitlement = el.grossAccruedDays;
     cappedAtLimit = el.cappedAtLimit;
     remainingBalance = el.remainingDays;
+    ordinaryCap = el.maxAccumulationCap;
+    effectiveCapWithRefused = el.effectiveCapWithRefused ?? (ordinaryCap !== null ? round2(ordinaryCap + refusedAdjustment) : null);
+    ordinaryRemainingBalance = round2(Math.max(0, el.remainingDays - refusedAdjustment));
   } else if (rule.accrual_method === 'per_service_period') {
     let completedMonths = 0;
     if (joinDate && isValidIsoDateString(joinDate) && isValidIsoDateString(asOfDate)) {
@@ -1265,34 +1397,41 @@ export function computeLeaveBalanceForRule(params: {
       }
     }
     accruedLeave = round2(completedMonths * Math.max(0, rule.accrual_rate));
-    const rawRemaining =
+    const ordinaryRaw =
       openingBalance +
       accruedLeave +
       carryForward +
-      manualAdjustment +
-      refusedAdjustment -
+      manualAdjustment -
       usedDays -
       encashment -
-      (reservePendingBalance ? pendingDays : 0);
-    const cappedVal =
-      rule.max_accumulation > 0 ? Math.min(rule.max_accumulation, rawRemaining) : rawRemaining;
-    cappedAtLimit = rule.max_accumulation > 0 && rawRemaining > rule.max_accumulation;
-    remainingBalance = round2(Math.max(0, cappedVal));
+      reservedPendingDays;
+    const ordinaryPositive = Math.max(0, round2(ordinaryRaw));
+    const cappedOrdinary =
+      ordinaryCap !== null ? Math.min(ordinaryCap, ordinaryPositive) : ordinaryPositive;
+    cappedAtLimit = ordinaryCap !== null && ordinaryRaw >= 0 && ordinaryPositive > ordinaryCap;
+    ordinaryRemainingBalance = round2(cappedOrdinary);
+    remainingBalance =
+      ordinaryRaw >= 0
+        ? round2(cappedOrdinary + refusedAdjustment)
+        : round2(Math.max(0, ordinaryRaw + refusedAdjustment));
   } else {
     // Fixed annual, manual, or company_defined
     const rawEntitlement =
       rule.accrual_method === 'fixed_annual' ? Math.max(0, rule.annual_entitlement) : 0;
-    const rawRemaining =
+    const ordinaryRaw =
       openingBalance +
       rawEntitlement +
       carryForward +
-      manualAdjustment +
-      refusedAdjustment -
+      manualAdjustment -
       usedDays -
       encashment -
-      (reservePendingBalance ? pendingDays : 0);
+      reservedPendingDays;
+    ordinaryCap = null;
+    effectiveCapWithRefused = null;
+    ordinaryRemainingBalance =
+      rule.leave_type === 'unpaid' ? 0 : round2(Math.max(0, ordinaryRaw));
     remainingBalance =
-      rule.leave_type === 'unpaid' ? 0 : round2(Math.max(0, rawRemaining));
+      rule.leave_type === 'unpaid' ? 0 : round2(Math.max(0, ordinaryRaw + refusedAdjustment));
   }
 
   return {
@@ -1310,7 +1449,13 @@ export function computeLeaveBalanceForRule(params: {
     rejected_leave: round2(rejectedDays),
     cancelled_leave: round2(cancelledDays),
     manual_adjustment: round2(manualAdjustment + refusedAdjustment),
+    refused_leave_protected: round2(refusedAdjustment),
+    raw_manual_adjustment: round2(manualAdjustment),
     encashment: round2(encashment),
+    reserved_pending_leave: round2(reservedPendingDays),
+    ordinary_remaining_balance: round2(ordinaryRemainingBalance),
+    ordinary_cap: ordinaryCap,
+    effective_cap_with_refused: effectiveCapWithRefused,
     remaining_balance: round2(remainingBalance),
     capped_at_limit: cappedAtLimit,
   };
@@ -1318,15 +1463,152 @@ export function computeLeaveBalanceForRule(params: {
 
 /**
  * Computes eligible carry-forward balance rolling over from `fromYear` into `fromYear + 1`.
+ * Preserves BLA Sec. 117(7) protected refused leave separately beyond the ordinary cap.
  */
 export function computeCarryForwardToNextYear(params: {
   rule: LeaveCategoryRule;
   fromYearSnapshot: LeaveBalanceSnapshot;
+  maxAccumulationCapOverride?: number | null;
 }): number {
-  const { rule, fromYearSnapshot } = params;
+  const { rule, fromYearSnapshot, maxAccumulationCapOverride } = params;
   if (!rule.carry_forward_allowed) return 0;
-  const maxCap = rule.max_accumulation > 0 ? rule.max_accumulation : fromYearSnapshot.remaining_balance;
-  return round2(Math.max(0, Math.min(maxCap, fromYearSnapshot.remaining_balance)));
+
+  const refusedProtected = Math.max(0, fromYearSnapshot.refused_leave_protected ?? 0);
+  const ordinaryRemaining =
+    typeof fromYearSnapshot.ordinary_remaining_balance === 'number'
+      ? Math.max(0, fromYearSnapshot.ordinary_remaining_balance)
+      : Math.max(0, fromYearSnapshot.remaining_balance - refusedProtected);
+
+  const resolvedCap =
+    maxAccumulationCapOverride !== undefined
+      ? maxAccumulationCapOverride
+      : fromYearSnapshot.ordinary_cap !== undefined
+        ? fromYearSnapshot.ordinary_cap
+        : rule.max_accumulation > 0
+          ? rule.max_accumulation
+          : null;
+
+  const cappedOrdinary =
+    resolvedCap !== null && resolvedCap > 0
+      ? Math.min(resolvedCap, ordinaryRemaining)
+      : ordinaryRemaining;
+
+  return round2(Math.max(0, cappedOrdinary + refusedProtected));
+}
+
+export interface CarryForwardPlan {
+  eligible: boolean;
+  fromYear: number;
+  toYear: number;
+  leaveType: LeaveType;
+  customCategoryId: string | null;
+  ordinaryCarryForward: number;
+  refusedLeaveProtected: number;
+  totalCarryForward: number;
+  existingCarryForwardInTargetYear: number;
+  existingRefusedInTargetYear: number;
+  deltaCarryForward: number;
+  deltaRefusedLeave: number;
+  alreadyCarriedForward: boolean;
+}
+
+/**
+ * Computes an idempotent, duplicate-safe carry-forward plan from `fromYear` to `fromYear + 1`.
+ * Separates ordinary carried balance (subject to ordinary cap) from Sec. 117(7) refused leave
+ * protection so re-running never double-credits and refused leave is never lost under the cap.
+ */
+export function computeCarryForwardPlan(params: {
+  rule: LeaveCategoryRule;
+  fromYearSnapshot: LeaveBalanceSnapshot;
+  existingAdjustments: LeaveBalanceAdjustment[];
+  ownerUserId?: string | null;
+  maxAccumulationCapOverride?: number | null;
+}): CarryForwardPlan {
+  const { rule, fromYearSnapshot, existingAdjustments, ownerUserId, maxAccumulationCapOverride } = params;
+  const fromYear = fromYearSnapshot.year;
+  const toYear = fromYear + 1;
+  const customCategoryId = rule.leave_type === 'custom' ? rule.id : null;
+
+  let existingCarryForwardInTargetYear = 0;
+  let existingRefusedInTargetYear = 0;
+
+  for (const adj of existingAdjustments) {
+    if (!belongsToOwner(adj.user_id, ownerUserId)) continue;
+    if (adj.leave_year !== toYear) continue;
+    const adjMatch =
+      rule.leave_type === 'custom'
+        ? adj.leave_type === 'custom' && adj.custom_category_id === rule.id
+        : adj.leave_type === rule.leave_type;
+    if (!adjMatch) continue;
+    if (adj.adjustment_type === 'carry_forward') {
+      existingCarryForwardInTargetYear += Math.max(0, adj.days);
+    } else if (adj.adjustment_type === 'refused_leave_adjustment') {
+      existingRefusedInTargetYear += Math.max(0, adj.days);
+    }
+  }
+
+  existingCarryForwardInTargetYear = round2(existingCarryForwardInTargetYear);
+  existingRefusedInTargetYear = round2(existingRefusedInTargetYear);
+
+  if (!rule.carry_forward_allowed) {
+    return {
+      eligible: false,
+      fromYear,
+      toYear,
+      leaveType: rule.leave_type,
+      customCategoryId,
+      ordinaryCarryForward: 0,
+      refusedLeaveProtected: 0,
+      totalCarryForward: 0,
+      existingCarryForwardInTargetYear,
+      existingRefusedInTargetYear,
+      deltaCarryForward: 0,
+      deltaRefusedLeave: 0,
+      alreadyCarriedForward: false,
+    };
+  }
+
+  const refusedLeaveProtected = round2(Math.max(0, fromYearSnapshot.refused_leave_protected ?? 0));
+  const ordinaryRemaining =
+    typeof fromYearSnapshot.ordinary_remaining_balance === 'number'
+      ? Math.max(0, fromYearSnapshot.ordinary_remaining_balance)
+      : Math.max(0, fromYearSnapshot.remaining_balance - refusedLeaveProtected);
+
+  const resolvedCap =
+    maxAccumulationCapOverride !== undefined
+      ? maxAccumulationCapOverride
+      : fromYearSnapshot.ordinary_cap !== undefined
+        ? fromYearSnapshot.ordinary_cap
+        : rule.max_accumulation > 0
+          ? rule.max_accumulation
+          : null;
+
+  const ordinaryCarryForward = round2(
+    resolvedCap !== null && resolvedCap > 0
+      ? Math.min(resolvedCap, ordinaryRemaining)
+      : ordinaryRemaining
+  );
+  const totalCarryForward = round2(ordinaryCarryForward + refusedLeaveProtected);
+  const deltaCarryForward = round2(Math.max(0, ordinaryCarryForward - existingCarryForwardInTargetYear));
+  const deltaRefusedLeave = round2(Math.max(0, refusedLeaveProtected - existingRefusedInTargetYear));
+  const alreadyCarriedForward =
+    totalCarryForward > 0 && deltaCarryForward === 0 && deltaRefusedLeave === 0;
+
+  return {
+    eligible: true,
+    fromYear,
+    toYear,
+    leaveType: rule.leave_type,
+    customCategoryId,
+    ordinaryCarryForward,
+    refusedLeaveProtected,
+    totalCarryForward,
+    existingCarryForwardInTargetYear,
+    existingRefusedInTargetYear,
+    deltaCarryForward,
+    deltaRefusedLeave,
+    alreadyCarriedForward,
+  };
 }
 
 export function computeAllLeaveBalances(params: {
@@ -1401,7 +1683,9 @@ export function computeAllLeaveBalances(params: {
       adjustments,
       reservePendingBalance: policy.reserve_pending_balance,
       eligibleWorkedDaysForYear: eligibleWorkedDates.length,
-      ...(rule.leave_type === 'annual' && rule.accrual_method === 'per_workday'
+      ...(rule.leave_type === 'annual' &&
+      rule.accrual_method === 'per_workday' &&
+      rule.source_type === 'statutory'
         ? {
             segmentedAccrual,
             maxAccumulationCapOverride: annualMaxCapOverride,
@@ -1456,6 +1740,7 @@ export function validateLeaveApplication(params: {
   existingLeaves: LeaveRequest[];
   attendance: AttendanceRecord[];
   allowIntentionalOverlap?: boolean;
+  reservePendingBalance?: boolean;
   ownerUserId?: string | null;
 }): LeaveValidationResult {
   const {
@@ -1472,6 +1757,7 @@ export function validateLeaveApplication(params: {
     existingLeaves,
     attendance,
     allowIntentionalOverlap = false,
+    reservePendingBalance = false,
     ownerUserId,
   } = params;
 
@@ -1568,12 +1854,14 @@ export function validateLeaveApplication(params: {
 
   // Balance sufficiency check (skip for unpaid/manual unlimited categories or non-deducting statuses)
   let availableBalance: number | null = null;
+  const consumesBalance =
+    ACTIVE_LEAVE_STATUSES.has(status) || (reservePendingBalance && status === 'pending');
   if (
     matchedRule &&
     matchedRule.leave_type !== 'unpaid' &&
     matchedRule.accrual_method !== 'manual' &&
     matchedRule.accrual_method !== 'company_defined' &&
-    ACTIVE_LEAVE_STATUSES.has(status) &&
+    consumesBalance &&
     requestedDays > 0
   ) {
     const bal = balances.find((b) =>
@@ -1582,16 +1870,39 @@ export function validateLeaveApplication(params: {
         : b.leave_type === leaveType
     );
     if (bal) {
-      // When editing an existing active leave of the same type, restore its previous days for validation
+      // When editing an existing leave in the same category and snapshot year, restore its prior days
       let priorCredit = 0;
       if (editingId) {
         const prev = scopedExistingLeaves.find((l) => l.id === editingId);
-        if (prev && ACTIVE_LEAVE_STATUSES.has(prev.status) && prev.leave_type === leaveType) {
-          priorCredit = getLeaveRecordDayCount(prev);
+        const sameCategory =
+          prev &&
+          (leaveType === 'custom'
+            ? prev.leave_type === 'custom' && prev.custom_category_id === customCategoryId
+            : prev.leave_type === leaveType);
+        const prevConsumes =
+          prev &&
+          (ACTIVE_LEAVE_STATUSES.has(prev.status) ||
+            (reservePendingBalance && prev.status === 'pending'));
+        if (prev && sameCategory && prevConsumes) {
+          priorCredit = countLeaveDaysInYear(prev, bal.year);
         }
       }
+      const requestedDaysInBalYear = countLeaveDaysInRange(
+        {
+          id: editingId ?? 'draft-validation',
+          user_id: ownerUserId ?? '',
+          leave_type: leaveType,
+          start_date: startDate,
+          end_date: endDate,
+          day_portion: dayPortion,
+          status,
+          reason,
+        },
+        `${bal.year}-01-01`,
+        `${bal.year}-12-31`
+      );
       availableBalance = round2(bal.remaining_balance + priorCredit);
-      if (requestedDays > availableBalance) {
+      if (requestedDaysInBalYear > availableBalance) {
         warnings.push('insufficient_balance');
       }
     }
@@ -1632,8 +1943,8 @@ export function applyLeaveStatusTransition(params: {
     status: nextStatus,
     status_history: nextHistory,
     updated_at: nowIso,
-    cancelled_at: nextStatus === 'cancelled' ? nowIso : record.cancelled_at ?? null,
-    cancelled_reason: nextStatus === 'cancelled' ? (note?.trim() ?? record.cancelled_reason ?? '') : record.cancelled_reason,
+    cancelled_at: nextStatus === 'cancelled' ? nowIso : null,
+    cancelled_reason: nextStatus === 'cancelled' ? (note?.trim() ?? record.cancelled_reason ?? '') : '',
   };
 }
 

@@ -647,7 +647,19 @@
     "accrual_per_workday": "কর্মদিবস ভিত্তিক",
     "accrual_per_service_period": "চাকরির মেয়াদ ভিত্তিক",
     "accrual_manual": "ম্যানুয়াল",
-    "accrual_company_defined": "কোম্পানি নির্ধারিত"
+    "accrual_company_defined": "কোম্পানি নির্ধারিত",
+    "crossYearDaysLabel": "{{year}} সালে {{daysInYear}} দিন · মোট {{totalDays}} দিন",
+    "refusedProtectedBadge": "ধারা ১১৭(৭) সংরক্ষিত: {{days}} দিন",
+    "reservedPendingBadge": "অপেক্ষমাণ সংরক্ষিত: {{days}} দিন",
+    "carryForwardTitle": "{{nextYear}} সালে জের স্থানান্তর",
+    "carryForwardHint": "যোগ্য বর্ষশেষ ব্যালেন্স ও ধারা ১১৭(৭) প্রত্যাখ্যাত ছুটির জের পরবর্তী বছরের লেজারে ম্যানুয়ালি সংরক্ষণ করুন। পূর্বে যুক্ত করা জের কখনো দ্বিগুণ হবে না।",
+    "carryForwardApplyBtn": "জের স্থানান্তর",
+    "carryForwardAlreadyDone": "ইতিমধ্যে স্থানান্তরিত",
+    "carryForwardNoneEligible": "{{year}} সালে স্থানান্তরযোগ্য কোনো ছুটি নেই।",
+    "carryForwardAppliedToast": "{{nextYear}} সালের জের লেজারে সংরক্ষিত হয়েছে।",
+    "carryForwardOrdinaryLabel": "সাধারণ",
+    "carryForwardRefusedLabel": "প্রত্যাখ্যাত (১১৭(৭))",
+    "carryForwardPendingAdd": "যোগ হবে: +{{days}} দিন"
   },
   "holidayComp": {
     "title": "ছুটি সমন্বয় হিসাব",

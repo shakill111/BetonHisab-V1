@@ -27,7 +27,10 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import { getCurrentMonthYear, getTodayIsoDate } from './dateHelpers';
-import { createDefaultLeavePolicySettings } from './leaveHolidayEngine';
+import {
+  createDefaultLeavePolicySettings,
+  normalizeLoadedLeavePolicy,
+} from './leaveHolidayEngine';
 import type { ReminderTracker } from './notificationEngine';
 import { createBlankProfile, isUuid } from './profileHydrationHelpers';
 
@@ -326,7 +329,7 @@ export function sanitizeDemoSnapshot(
     leaveRules: filterDemoOwnedRecords<LeaveCategoryRule>(parsedObj.leaveRules),
     leaveAdjustments: filterDemoOwnedRecords<LeaveBalanceAdjustment>(parsedObj.leaveAdjustments),
     leavePolicy: parsedObj.leavePolicy
-      ? { ...createDefaultLeavePolicySettings(), ...parsedObj.leavePolicy }
+      ? normalizeLoadedLeavePolicy(parsedObj.leavePolicy as Partial<LeavePolicySettings>)
       : createDefaultLeavePolicySettings(),
     paySlips: filterDemoOwnedRecords<PaySlip>(parsedObj.paySlips),
     companies:

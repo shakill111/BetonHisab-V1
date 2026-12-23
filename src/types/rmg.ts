@@ -270,7 +270,13 @@ export interface LeaveBalanceSnapshot {
   rejected_leave: number;
   cancelled_leave: number;
   manual_adjustment: number;
+  refused_leave_protected?: number;
+  raw_manual_adjustment?: number;
   encashment: number;
+  reserved_pending_leave?: number;
+  ordinary_remaining_balance?: number;
+  ordinary_cap?: number | null;
+  effective_cap_with_refused?: number | null;
   remaining_balance: number;
   capped_at_limit: boolean;
 }
