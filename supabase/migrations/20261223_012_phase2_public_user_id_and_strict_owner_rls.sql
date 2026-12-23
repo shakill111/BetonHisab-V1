@@ -23,7 +23,7 @@
 --        - public.pay_slips (preserving `locked = false` UPDATE/DELETE guards)
 --        - public.leaves (preserving all 7 status enum values)
 --        - public.notifications (private owner CRUD + global read-only)
---        - public.leave_category_rules (owner CRUD + shared NULL read-only)
+--        - public.leave_category_rules (owner CRUD only; user_id is NOT NULL)
 --        - public.leave_balance_adjustments
 --        - public.holiday_events
 --        - public.leave_policy_settings
@@ -98,22 +98,18 @@ alter table public.users
   add column if not exists public_user_id text;
 
 -- 1.4 BEFORE INSERT trigger: assign permanent 9-digit ID automatically for ALL
---     signups (compatible with existing handle_new_auth_user() without rewriting it).
---     Always overrides client-supplied values from authenticated/anon callers.
+--     inserts (compatible with existing handle_new_auth_user() without rewriting it).
+--     Unconditionally overwrites any supplied value so client callers (via PostgREST,
+--     legacy or current JWT claims, or SET LOCAL ROLE tests) can never spoof an ID.
+--     Note: idempotent backfill in Section 1.6 uses UPDATE, not INSERT.
 create or replace function public.assign_public_user_id_on_insert()
 returns trigger
 language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
-declare
-  v_is_client boolean :=
-    current_user in ('authenticated', 'anon')
-    or coalesce(current_setting('request.jwt.claim.role', true), '') in ('authenticated', 'anon');
 begin
-  if v_is_client or new.public_user_id is null or new.public_user_id !~ '^[0-9]{9}$' then
-    new.public_user_id := public.generate_unique_public_user_id();
-  end if;
+  new.public_user_id := public.generate_unique_public_user_id();
   return new;
 end;
 $$;
@@ -131,6 +127,8 @@ create trigger trg_users_assign_public_user_id
 --     - Client callers (`authenticated` / `anon`) cannot set `public_user_id`, change `role`,
 --       change `is_banned`, or spoof `email` to anything other than `old.email` or their own
 --       authoritative `auth.users.email`.
+--       Note: inside SECURITY DEFINER, current_user is the function owner (postgres),
+--       so detect client callers via session_user + legacy/current JWT role claims.
 create or replace function public.enforce_users_identity_guards()
 returns trigger
 language plpgsql
@@ -138,9 +136,14 @@ security definer
 set search_path = public, auth, pg_temp
 as $$
 declare
+  v_jwt_role text := coalesce(
+    nullif(current_setting('request.jwt.claim.role', true), ''),
+    nullif((select auth.jwt() ->> 'role'), ''),
+    ''
+  );
   v_is_client boolean :=
-    current_user in ('authenticated', 'anon')
-    or coalesce(current_setting('request.jwt.claim.role', true), '') in ('authenticated', 'anon');
+    session_user in ('authenticated', 'anon')
+    or v_jwt_role in ('authenticated', 'anon');
   v_auth_email text;
 begin
   if new.id is distinct from old.id then
@@ -283,7 +286,17 @@ create policy "users_select_owner_strict"
 create policy "users_insert_owner_strict"
   on public.users for insert
   to authenticated
-  with check ((select auth.uid()) = id and role = 'worker' and is_banned = false);
+  with check (
+    (select auth.uid()) = id
+    and role = 'worker'
+    and is_banned = false
+    and lower(email) = lower(coalesce((select auth.jwt() ->> 'email'), ''))
+    and btrim(email) <> ''
+  );
+-- Note: handle_new_auth_user() runs as SECURITY DEFINER (owner: postgres) and bypasses
+-- RLS, while trg_users_assign_public_user_id still assigns a server-generated 9-digit ID.
+-- Caveat: INSERT ... ON CONFLICT DO UPDATE checks the INSERT policy even on conflict;
+-- after an email change before JWT refresh, client upsert may briefly fail (non-fatal warning).
 
 create policy "users_update_owner_strict"
   on public.users for update
@@ -538,7 +551,7 @@ create policy "notifications_delete_private_owner_strict"
   to authenticated
   using ((select auth.uid()) = user_id and is_global = false);
 
--- 2.9 public.leave_category_rules (owner CRUD; shared NULL-owner rows read-only if nullable)
+-- 2.9 public.leave_category_rules (strict owner-only CRUD; user_id is NOT NULL in live & repo schema)
 alter table public.leave_category_rules enable row level security;
 
 drop policy if exists "leave_rules_owner_all" on public.leave_category_rules;
@@ -547,14 +560,15 @@ drop policy if exists "Users insert own leave rules" on public.leave_category_ru
 drop policy if exists "Users update own leave rules" on public.leave_category_rules;
 drop policy if exists "Users delete own leave rules" on public.leave_category_rules;
 drop policy if exists "leave_rules_select_owner_or_shared_strict" on public.leave_category_rules;
+drop policy if exists "leave_rules_select_owner_strict" on public.leave_category_rules;
 drop policy if exists "leave_rules_insert_owner_strict" on public.leave_category_rules;
 drop policy if exists "leave_rules_update_owner_strict" on public.leave_category_rules;
 drop policy if exists "leave_rules_delete_owner_strict" on public.leave_category_rules;
 
-create policy "leave_rules_select_owner_or_shared_strict"
+create policy "leave_rules_select_owner_strict"
   on public.leave_category_rules for select
   to authenticated
-  using ((select auth.uid()) = user_id or user_id is null);
+  using ((select auth.uid()) = user_id);
 
 create policy "leave_rules_insert_owner_strict"
   on public.leave_category_rules for insert

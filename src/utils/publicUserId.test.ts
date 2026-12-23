@@ -272,4 +272,64 @@ test('Phase 2 migration SQL enforces strict owner-only policies and immutable 9-
   assert.ok(sql.includes('alter column public_user_id set not null'));
   assert.ok(sql.includes('trg_users_assign_public_user_id'));
   assert.ok(sql.includes('trg_users_enforce_identity_guards'));
+
+  // Must restore authoritative JWT email check + non-blank guard on users_insert_owner_strict
+  const usersInsertMatch = sql.match(/create policy "users_insert_owner_strict"[\s\S]*?;/i);
+  assert.ok(usersInsertMatch, 'users_insert_owner_strict policy must exist');
+  assert.ok(
+    usersInsertMatch[0].includes("lower(email) = lower(coalesce((select auth.jwt() ->> 'email'), ''))"),
+    'users_insert_owner_strict must verify JWT email'
+  );
+  assert.ok(
+    usersInsertMatch[0].includes("btrim(email) <> ''"),
+    'users_insert_owner_strict must reject blank email strings'
+  );
+
+  // Must NOT allow NULL-owner reads on leave_category_rules (user_id is NOT NULL)
+  assert.ok(
+    sql.includes('drop policy if exists "leave_rules_select_owner_or_shared_strict"'),
+    'must drop previous leave_rules_select_owner_or_shared_strict policy for idempotency'
+  );
+  const leaveRulesSelectMatch = sql.match(/create policy "leave_rules_select_owner_strict"[\s\S]*?;/i);
+  assert.ok(leaveRulesSelectMatch, 'leave_rules_select_owner_strict policy must exist');
+  assert.equal(
+    /user_id\s+is\s+null/i.test(leaveRulesSelectMatch[0]),
+    false,
+    'leave_rules_select_owner_strict must not include user_id is null'
+  );
+
+  // Must NOT rely on current_user inside SECURITY DEFINER triggers
+  const assignFnMatch = sql.match(
+    /create or replace function public\.assign_public_user_id_on_insert\(\)[\s\S]*?\$\$;/i
+  );
+  assert.ok(assignFnMatch, 'assign_public_user_id_on_insert must exist');
+  assert.equal(
+    /current_user\s+in\s*\(/i.test(assignFnMatch[0]),
+    false,
+    'assign_public_user_id_on_insert must not rely on current_user inside SECURITY DEFINER'
+  );
+  assert.ok(
+    /begin\s+new\.public_user_id\s*:=\s*public\.generate_unique_public_user_id\(\);\s+return new;\s+end;/i.test(
+      assignFnMatch[0]
+    ),
+    'assign_public_user_id_on_insert must unconditionally assign server-generated public_user_id'
+  );
+
+  const guardFnMatch = sql.match(
+    /create or replace function public\.enforce_users_identity_guards\(\)[\s\S]*?\$\$;/i
+  );
+  assert.ok(guardFnMatch, 'enforce_users_identity_guards must exist');
+  assert.equal(
+    /current_user\s+in\s*\(/i.test(guardFnMatch[0]),
+    false,
+    'enforce_users_identity_guards must not rely on current_user inside SECURITY DEFINER'
+  );
+  assert.ok(
+    guardFnMatch[0].includes("auth.jwt() ->> 'role'"),
+    'enforce_users_identity_guards must check current JWT role claim via auth.jwt()'
+  );
+  assert.ok(
+    guardFnMatch[0].includes("session_user in ('authenticated', 'anon')"),
+    'enforce_users_identity_guards must check session_user for direct client sessions'
+  );
 });
