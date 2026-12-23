@@ -421,9 +421,12 @@ export function isStatutoryEarnedLeaveCapDefined(
 }
 
 /**
- * Authoritative statutory ordinary Earned Leave accumulation cap under BLA Sec. 117(5) (adult)
- * and Sec. 117(6) (adolescent). Does NOT include Sec. 117(7) refused leave, which is protected
- * separately beyond the ordinary ceiling.
+ * Legacy numeric fallback helper for established statutory caps under BLA Sec. 117(5) (adult)
+ * and Sec. 117(6) (adolescent).
+ * IMPORTANT: This helper is NOT authoritative for whether a statutory cap exists because it
+ * returns 40 as a legacy numeric fallback for undefined-cap combinations.
+ * Callers MUST use `getStatutoryEarnedLeaveCapOrNull()` (or `resolveEarnedLeaveCapDraftForPolicy()`)
+ * to determine statutory cap existence and avoid fabricating a 40-day statutory default.
  */
 export function getDefaultEarnedLeaveCapForEstablishment(
   establishmentType: EstablishmentType,
@@ -456,7 +459,7 @@ export function getDefaultEarnedLeaveCapForEstablishment(
     case 'newspaper':
     case 'custom':
     default:
-      return 40; // Editable policy fallback; isStatutoryEarnedLeaveCapDefined() returns false
+      return 40; // Legacy fallback only; getStatutoryEarnedLeaveCapOrNull() returns null
   }
 }
 
@@ -503,6 +506,161 @@ export function normalizeLoadedLeavePolicy(
   }
 
   return merged;
+}
+
+export interface ResolvedEarnedLeaveCapDraft {
+  /** UI input string: '' when statutory cap is null and no custom/legacy cap is active. */
+  capInput: string;
+  /** Tri-state provenance for `earned_leave_max_cap_is_custom`. */
+  capIsCustom: boolean | null | undefined;
+  /** Authoritative statutory cap from `getStatutoryEarnedLeaveCapOrNull()`, or `null` when undefined. */
+  statutoryCap: number | null;
+}
+
+/**
+ * Authoritative helper for hydrating or transitioning the Earned Leave ordinary-cap draft state.
+ * Uses `getStatutoryEarnedLeaveCapOrNull()` as the sole authority for statutory caps.
+ * Never assigns 40 as a statutory default for undefined-cap combinations and always preserves
+ * explicit custom caps (`true`) and legacy/unknown values (`null` / `undefined`).
+ */
+export function resolveEarnedLeaveCapDraftForPolicy(params: {
+  establishmentType: EstablishmentType;
+  ageCategory: WorkerAgeCategory;
+  currentCapInput: string | number | null | undefined;
+  currentCapIsCustom: boolean | null | undefined;
+  mode: 'hydrate' | 'transition';
+}): ResolvedEarnedLeaveCapDraft {
+  const { establishmentType, ageCategory, currentCapInput, currentCapIsCustom, mode } = params;
+  const statutoryCap = getStatutoryEarnedLeaveCapOrNull(establishmentType, ageCategory);
+  const rawText =
+    currentCapInput === null || currentCapInput === undefined ? '' : String(currentCapInput).trim();
+  const parsed = rawText === '' ? NaN : Number(rawText);
+  const hasValidPositive = Number.isFinite(parsed) && parsed > 0;
+  const cleanPositiveText = hasValidPositive ? String(Math.round(parsed)) : '';
+
+  if (mode === 'hydrate') {
+    if (currentCapIsCustom === true && hasValidPositive) {
+      return { capInput: cleanPositiveText, capIsCustom: true, statutoryCap };
+    }
+    if (currentCapIsCustom === false) {
+      return {
+        capInput: statutoryCap !== null ? String(statutoryCap) : '',
+        capIsCustom: false,
+        statutoryCap,
+      };
+    }
+    // Legacy/unknown provenance (`null` or `undefined`): preserve existing positive value untouched
+    return {
+      capInput: hasValidPositive ? cleanPositiveText : statutoryCap !== null ? String(statutoryCap) : '',
+      capIsCustom: currentCapIsCustom,
+      statutoryCap,
+    };
+  }
+
+  // mode === 'transition' (establishment or worker_age_category changed)
+  if (currentCapIsCustom === true && hasValidPositive) {
+    return {
+      capInput: cleanPositiveText,
+      capIsCustom: true,
+      statutoryCap,
+    };
+  }
+
+  if (statutoryCap !== null) {
+    return {
+      capInput: String(statutoryCap),
+      capIsCustom: false,
+      statutoryCap,
+    };
+  }
+
+  // Statutory cap is undefined (`null`):
+  // Preserve legacy/unknown positive values without overwriting; otherwise clear input to ''
+  // with `capIsCustom = false` so no invented 40-day cap is ever presented as statutory.
+  if ((currentCapIsCustom === null || currentCapIsCustom === undefined) && hasValidPositive) {
+    return {
+      capInput: cleanPositiveText,
+      capIsCustom: currentCapIsCustom,
+      statutoryCap: null,
+    };
+  }
+
+  return {
+    capInput: '',
+    capIsCustom: false,
+    statutoryCap: null,
+  };
+}
+
+export interface ResolvedEarnedLeaveCapSave {
+  /** Integer safe for Postgres `earned_leave_max_cap integer not null check (1..366)`. */
+  dbMaxCap: number;
+  /** Tri-state provenance for `earned_leave_max_cap_is_custom`. */
+  capIsCustom: boolean | null | undefined;
+  /** Effective ordinary cap used in domain calculations (`null` means uncapped / no statutory cap). */
+  effectiveCapOrNull: number | null;
+}
+
+/**
+ * Authoritative save-time resolver ensuring:
+ * - Explicit custom caps (`true` + valid positive integer) persist verbatim as custom.
+ * - Legacy/unknown values (`null`/`undefined` + valid positive integer) are preserved safely.
+ * - Statutory-default policies (`false`) use `getStatutoryEarnedLeaveCapOrNull()`.
+ * - Undefined statutory caps (`null` + `false`) never claim 40 is statutory in domain calculations
+ *   (`effectiveCapOrNull: null`); `dbMaxCap` preserves the prior positive DB column value solely to
+ *   satisfy the existing Postgres `NOT NULL CHECK (1..366)` constraint.
+ */
+export function resolveEarnedLeaveCapForSave(params: {
+  establishmentType: EstablishmentType;
+  ageCategory: WorkerAgeCategory;
+  capInput: string | number | null | undefined;
+  capIsCustom: boolean | null | undefined;
+  existingStoredCap?: number | null;
+}): ResolvedEarnedLeaveCapSave {
+  const { establishmentType, ageCategory, capInput, capIsCustom, existingStoredCap } = params;
+  const statutoryCap = getStatutoryEarnedLeaveCapOrNull(establishmentType, ageCategory);
+  const rawText = capInput === null || capInput === undefined ? '' : String(capInput).trim();
+  const parsed = rawText === '' ? NaN : Number(rawText);
+  const hasValidPositive = Number.isFinite(parsed) && parsed > 0;
+  const clampedInput = hasValidPositive ? Math.min(366, Math.max(1, Math.round(parsed))) : null;
+
+  if (capIsCustom === true && clampedInput !== null) {
+    return {
+      dbMaxCap: clampedInput,
+      capIsCustom: true,
+      effectiveCapOrNull: clampedInput,
+    };
+  }
+
+  if ((capIsCustom === null || capIsCustom === undefined) && clampedInput !== null) {
+    return {
+      dbMaxCap: clampedInput,
+      capIsCustom,
+      effectiveCapOrNull: clampedInput,
+    };
+  }
+
+  if (statutoryCap !== null) {
+    return {
+      dbMaxCap: statutoryCap,
+      capIsCustom: false,
+      effectiveCapOrNull: statutoryCap,
+    };
+  }
+
+  // No statutory cap and no custom/legacy input: keep effectiveCapOrNull = null (uncapped)
+  const existingValid =
+    typeof existingStoredCap === 'number' &&
+    Number.isFinite(existingStoredCap) &&
+    existingStoredCap > 0
+      ? Math.min(366, Math.max(1, Math.round(existingStoredCap)))
+      : null;
+
+  return {
+    dbMaxCap: existingValid ?? 40,
+    capIsCustom: false,
+    effectiveCapOrNull: null,
+  };
 }
 
 /**

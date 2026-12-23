@@ -6,7 +6,7 @@
 
 All confirmed Phase 5 code-level defects in the Leave & Holiday Balance Engine have been resolved inside the existing authoritative architecture, with zero critical or high unresolved code-level defects remaining.
 
-> **Verification scope note:** Static analysis, unit/regression tests (`274/274` passing), TypeScript strict check (`tsc --noEmit`), production Vite build, and EN/BN translation-key parity (`1239/1239`) were executed and passed. Live Supabase SQL execution and interactive browser E2E checks were **not** executed in this workspace.
+> **Verification scope note:** Static analysis, unit/regression tests (`276/276` passing), TypeScript strict check (`tsc --noEmit`), production Vite build, and EN/BN translation-key parity (`1239/1239`) were executed and passed. Live Supabase SQL execution and interactive browser E2E checks were **not** executed in this workspace.
 
 ---
 
@@ -96,7 +96,7 @@ All confirmed Phase 5 code-level defects in the Leave & Holiday Balance Engine h
 
 | Check | Command / Tool | Result |
 |---|---|---|
-| Unit & Regression Tests | `npx tsx --test src/utils/*.test.ts` | **PASS** (`tests 274, suites 10, pass 274, fail 0`) |
+| Unit & Regression Tests | `npx tsx --test src/utils/*.test.ts` | **PASS** (`tests 276, suites 10, pass 276, fail 0`) |
 | TypeScript Strict Check | `lint_applet` (`tsc --noEmit`) | **PASS** (`0` errors) |
 | Production Build | `compile_applet` (Vite build) | **PASS** |
 | EN/BN Translation Parity | Node key-diff script | **PASS** (`enCount: 1239, bnCount: 1239, missingBn: [], missingEn: []`) |
@@ -105,15 +105,37 @@ All confirmed Phase 5 code-level defects in the Leave & Holiday Balance Engine h
 
 ---
 
-## 9. Residual Risks & Follow-Ups
+## 9. Phase 5 Final Correction — Statutory Earned Leave Cap (Undefined-Cap Fallback Bug)
 
-1. **Fresh DB provisioning parity:** Ensure the external `phase3_leave_policy_persistence` columns (`worker_age_category`, `earned_leave_divisor_is_custom`, `earned_leave_max_cap_is_custom`) are included in any new Supabase environment.
-2. **Official Gazette verification:** Confirm the final Bangladesh Gazette text of Amendment Act 2026 (Act No. 43 of 2026) before changing `secondary_verified_pending_gazette` status on adult/adolescent factory EL divisors.
-3. **Interactive smoke test:** Run a manual browser verification pass across EN/BN, Light/Dark, Demo Mode, cross-year leave display, and Tab 3 Carry-Forward button against staging/live Supabase.
+- **Root Cause:** `getStatutoryEarnedLeaveCapOrNull()` is the sole authority returning `null` for undefined-cap combinations (`newspaper`/`adult`, `custom`/`adult`, `road_transport`/`adolescent`, `newspaper`/`adolescent`, `custom`/`adolescent`), while `getDefaultEarnedLeaveCapForEstablishment()` returns `40` as a legacy numeric fallback. `LeavesPage.tsx` called `getDefaultEarnedLeaveCapForEstablishment()` in both establishment and age-category change handlers and set `policyCapIsCustom = false`, risking an invented `40` being shown and saved as a statutory default. Additionally, initial state and `useEffect` hydration rendered raw DB placeholder integers (e.g., `40`) for undefined-cap policies with `earned_leave_max_cap_is_custom === false`.
+- **Exact Files & Functions Changed:**
+  - `src/utils/leaveHolidayEngine.ts`:
+    - Clarified JSDoc on `getDefaultEarnedLeaveCapForEstablishment()` (explicitly non-authoritative for statutory cap existence).
+    - Added `resolveEarnedLeaveCapDraftForPolicy()` (hydrates/transitions UI draft input and `earned_leave_max_cap_is_custom` solely from `getStatutoryEarnedLeaveCapOrNull()`, preserving explicit custom `true` and legacy `null`/`undefined` values).
+    - Added `resolveEarnedLeaveCapForSave()` (separates DB `NOT NULL CHECK (1..366)` integer compatibility from domain `effectiveCapOrNull: null`, never overwriting an existing valid stored cap with `40` when saving an empty undefined-cap input).
+  - `src/pages/LeavesPage.tsx`:
+    - Removed `getDefaultEarnedLeaveCapForEstablishment` import and usage completely.
+    - Updated initial policy draft state, `useEffect([leavePolicy])` sync, establishment-change handler, and age-category-change handler to use `resolveEarnedLeaveCapDraftForPolicy()`.
+    - Updated `handleSavePolicy()` to use `resolveEarnedLeaveCapForSave()`.
+    - Updated cap `<input>` placeholder to show statutory cap or `∞` (when undefined) and reset `policyCapIsCustom` to `false` when cleared to `''`.
+  - `src/utils/leaveHolidayEngine.test.ts`:
+    - Added 2 comprehensive regression tests covering all 9 established statutory combinations, all 5 undefined-cap combinations, capped→undefined and undefined→capped transitions, adult↔adolescent transitions, custom cap preservation, legacy `null`/`undefined` preservation, save/hydrate/balance round-trip, Demo Mode normalization (`sanitizeDemoSnapshot`), and a static assertion confirming `LeavesPage.tsx` never references `getDefaultEarnedLeaveCapForEstablishment`.
+- **Before vs. After Behavior:**
+  - **Before:** Switching to `newspaper`, `custom`, or adolescent `road_transport` set `policyCap = '40'` and `policyCapIsCustom = false`; clearing/hydrating undefined-cap policies displayed `'40'` instead of empty/configurable.
+  - **After:** Undefined-cap combinations clear `policyCap` to `''` with placeholder `∞` and `policyCapIsCustom = false` (`effectiveCapOrNull = null`, `annualRule.max_accumulation = 0`, uncapped balance). Explicit custom caps (`true`) and legacy values (`null`/`undefined`) are preserved untouched across switches and saves. Established statutory caps (`40`/`60`/`80`) remain unchanged.
+- **Note on Existing DB Constraint:** Postgres `public.leave_policy_settings.earned_leave_max_cap` remains `integer not null check (1..366)` because migrations `001`–`013` were NOT modified and no new SQL migration was created. In undefined-cap non-custom mode, the DB integer column only retains a valid positive constraint value while domain logic and UI treat the cap strictly as `null` / uncapped.
 
 ---
 
-## 10. Changed Files
+## 10. Residual Risks & Follow-Ups
+
+1. **Fresh DB provisioning parity:** Ensure the external `phase3_leave_policy_persistence` columns (`worker_age_category`, `earned_leave_divisor_is_custom`, `earned_leave_max_cap_is_custom`) are included in any new Supabase environment.
+2. **Official Gazette verification:** Confirm the final Bangladesh Gazette text of Amendment Act 2026 (Act No. 43 of 2026) before changing `secondary_verified_pending_gazette` status on adult/adolescent factory EL divisors.
+3. **Interactive smoke test:** Run a manual browser verification pass across EN/BN, Light/Dark, Demo Mode, cross-year leave display, undefined-cap policy transitions, and Tab 3 Carry-Forward button against staging/live Supabase.
+
+---
+
+## 11. Changed Files
 
 - `/src/types/rmg.ts`
 - `/src/utils/leaveHolidayEngine.ts`

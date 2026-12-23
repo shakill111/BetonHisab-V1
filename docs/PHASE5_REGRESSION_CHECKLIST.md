@@ -26,13 +26,18 @@ Verdict: **`PHASE 5 — COMPLETE (CODE-LEVEL)`**
 | 18 | Future attendance excluded when `asOfDate` clamped to `todayIso` | PASS | `P5-06 & P5-07` + `LeavesPage.tsx` (`attendanceAsOfDateForYear`) |
 | 19 | `allow_intentional_overlap` false blocks / true warns; custom category edit credit; pending warning when `reservePendingBalance = true` | PASS | `P5-06 & P5-07` |
 | 20 | Payroll/payslip consistency & locked payslip untouched | PASS | Existing `leaveHolidayEngine.test.ts` + `payrollAudit.test.ts` + `phase4Audit.test.ts` |
+| 21 | All 9 established statutory EL cap combinations (`factory`/`road_transport` adult 40; `tea`/`shop`/`commercial` adult 60; `factory`/`tea` adolescent 60; `shop`/`commercial` adolescent 80) | PASS | `P5 Final Correction` |
+| 22 | All 5 undefined-cap combinations (`newspaper`/`adult`, `custom`/`adult`, `road_transport`/`adolescent`, `newspaper`/`adolescent`, `custom`/`adolescent`) return `null`, display `''` (placeholder `∞`), evaluate uncapped (never `40`) | PASS | `P5 Final Correction` |
+| 23 | Capped ↔ undefined-cap & adult ↔ adolescent transitions never fabricate `40` | PASS | `P5 Final Correction` + `LeavesPage.tsx` |
+| 24 | Explicit custom caps (`true`) and legacy provenance (`null`/`undefined`) preserved across hydrate, transition, save, and Demo Mode | PASS | `P5 Final Correction` |
+| 25 | `LeavesPage.tsx` no longer imports or calls `getDefaultEarnedLeaveCapForEstablishment()` | PASS | `P5 Final Correction` static check |
 
 ## Static & Build Verification
 
-- [x] `npx tsx --test src/utils/*.test.ts` — `274/274` passing (`0` failed, `10` suites)
+- [x] `npx tsx --test src/utils/*.test.ts` — `276/276` passing (`0` failed, `10` suites)
 - [x] `tsc --noEmit` (`lint_applet`) — `0` errors
 - [x] Production Vite build (`compile_applet`) — succeeded
 - [x] EN/BN translation-key parity — `1239` EN / `1239` BN (`0` missing)
-- [x] Historical migrations `001`–`013` untouched
+- [x] Historical migrations `001`–`013` untouched; no new SQL migration created
 - [ ] Live Supabase SQL / RLS execution — not run (code-level verification only)
 - [ ] Interactive browser E2E smoke test — not run (code-level verification only)

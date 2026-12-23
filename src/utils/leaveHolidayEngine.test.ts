@@ -14,6 +14,8 @@ import { DEMO_WORKER_ID, sanitizeDemoSnapshot } from './authSessionHelpers';
 import type { PersistedAppState } from './authSessionHelpers';
 import { reconcileAppDataForSettlement } from './finalSettlementEngine';
 import { buildAlternativeHolidayLinks, buildApprovedLeaveDateSet, isWeeklyOffDate } from './fridayDutyEngine';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   applyLeaveStatusTransition,
   calculateAuthoritativeEarnedLeave,
@@ -29,6 +31,11 @@ import {
   evaluateMaternityEligibility,
   getLeaveRecordDayCount,
   getLeaveRecordYears,
+  getStatutoryEarnedLeaveCapOrNull,
+  isStatutoryEarnedLeaveCapDefined,
+  normalizeLoadedLeavePolicy,
+  resolveEarnedLeaveCapDraftForPolicy,
+  resolveEarnedLeaveCapForSave,
   resolveEffectiveLeaveRules,
   validateHolidayEvent,
   validateLeaveApplication,
@@ -1116,4 +1123,346 @@ test('P5-Historical effective rules remain stable when newer rules are introduce
   assert.equal(r2025.annual_entitlement, 10);
   assert.equal(r2026.annual_entitlement, 12);
 });
+
+test('P5 Final Correction: Established statutory caps and undefined-cap combinations never fabricate 40 as statutory', () => {
+  // 1. All established statutory cap combinations
+  const statutoryMatrix = [
+    ['factory', 'adult', 40],
+    ['road_transport', 'adult', 40],
+    ['tea_plantation', 'adult', 60],
+    ['shop', 'adult', 60],
+    ['commercial_industrial', 'adult', 60],
+    ['factory', 'adolescent', 60],
+    ['tea_plantation', 'adolescent', 60],
+    ['shop', 'adolescent', 80],
+    ['commercial_industrial', 'adolescent', 80],
+  ] as const;
+
+  for (const [est, age, expectedCap] of statutoryMatrix) {
+    assert.equal(getStatutoryEarnedLeaveCapOrNull(est, age), expectedCap);
+    assert.equal(isStatutoryEarnedLeaveCapDefined(est, age), true);
+
+    const policy = normalizeLoadedLeavePolicy({
+      establishment_type: est,
+      worker_age_category: age,
+      earned_leave_max_cap: 15, // stale non-custom value must sync to statutory
+      earned_leave_max_cap_is_custom: false,
+    });
+    assert.equal(policy.earned_leave_max_cap, expectedCap);
+    assert.equal(policy.earned_leave_max_cap_is_custom, false);
+
+    const hydrated = resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: est,
+      ageCategory: age,
+      currentCapInput: policy.earned_leave_max_cap,
+      currentCapIsCustom: policy.earned_leave_max_cap_is_custom,
+      mode: 'hydrate',
+    });
+    assert.equal(hydrated.capInput, String(expectedCap));
+    assert.equal(hydrated.capIsCustom, false);
+    assert.equal(hydrated.statutoryCap, expectedCap);
+  }
+
+  // 2. Every undefined-cap combination MUST return null and evaluate uncapped (never 40)
+  const undefinedMatrix = [
+    ['newspaper', 'adult'],
+    ['custom', 'adult'],
+    ['road_transport', 'adolescent'],
+    ['newspaper', 'adolescent'],
+    ['custom', 'adolescent'],
+  ] as const;
+
+  for (const [est, age] of undefinedMatrix) {
+    assert.equal(getStatutoryEarnedLeaveCapOrNull(est, age), null);
+    assert.equal(isStatutoryEarnedLeaveCapDefined(est, age), false);
+
+    // Even if DB column holds legacy 40 solely for CHECK (1..366), UI draft must be '' (not '40')
+    const hydrated = resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: est,
+      ageCategory: age,
+      currentCapInput: 40,
+      currentCapIsCustom: false,
+      mode: 'hydrate',
+    });
+    assert.equal(hydrated.capInput, '');
+    assert.equal(hydrated.capIsCustom, false);
+    assert.equal(hydrated.statutoryCap, null);
+
+    // Save + normalize round-trip keeps effectiveCapOrNull === null and balance uncapped
+    const saveRes = resolveEarnedLeaveCapForSave({
+      establishmentType: est,
+      ageCategory: age,
+      capInput: hydrated.capInput,
+      capIsCustom: hydrated.capIsCustom,
+      existingStoredCap: 40,
+    });
+    assert.equal(saveRes.effectiveCapOrNull, null);
+    assert.equal(saveRes.capIsCustom, false);
+
+    const persisted = normalizeLoadedLeavePolicy({
+      establishment_type: est,
+      worker_age_category: age,
+      earned_leave_max_cap: saveRes.dbMaxCap,
+      earned_leave_max_cap_is_custom: saveRes.capIsCustom,
+    });
+    const rules = resolveEffectiveLeaveRules({
+      year: 2026,
+      policy: persisted,
+      referenceDateIso: '2026-06-01',
+    });
+    const annualRule = rules.find((r) => r.leave_type === 'annual')!;
+    assert.equal(annualRule.max_accumulation, 0);
+
+    // Balance calculation with 55 opening days MUST NOT cap at 40!
+    const balances = computeAllLeaveBalances({
+      rules,
+      year: 2026,
+      leaves: [],
+      adjustments: [
+        {
+          id: `op-${est}-${age}`,
+          user_id: 'user-a',
+          leave_type: 'annual',
+          leave_year: 2026,
+          adjustment_type: 'opening_balance',
+          days: 55,
+          reason: 'Opening',
+          effective_date: '2026-01-01',
+        },
+      ],
+      attendance: [],
+      policy: persisted,
+      joinDate: '2024-01-01',
+      asOfDate: '2026-06-01',
+      ownerUserId: 'user-a',
+    });
+    const annualBal = balances.find((b) => b.leave_type === 'annual')!;
+    assert.equal(annualBal.ordinary_cap, null);
+    assert.equal(annualBal.capped_at_limit, false);
+    assert.equal(annualBal.remaining_balance, 55);
+  }
+});
+
+test('P5 Final Correction: Establishment & age-category transitions, custom preservation, legacy compatibility, and Demo Mode', () => {
+  // Capped -> Undefined-cap establishment transition clears input to '' (never leaves 40)
+  const factoryToNewspaper = resolveEarnedLeaveCapDraftForPolicy({
+    establishmentType: 'newspaper',
+    ageCategory: 'adult',
+    currentCapInput: '40',
+    currentCapIsCustom: false,
+    mode: 'transition',
+  });
+  assert.deepEqual(factoryToNewspaper, { capInput: '', capIsCustom: false, statutoryCap: null });
+
+  const factoryToCustom = resolveEarnedLeaveCapDraftForPolicy({
+    establishmentType: 'custom',
+    ageCategory: 'adult',
+    currentCapInput: '40',
+    currentCapIsCustom: false,
+    mode: 'transition',
+  });
+  assert.deepEqual(factoryToCustom, { capInput: '', capIsCustom: false, statutoryCap: null });
+
+  // Undefined-cap -> Capped establishment transition adopts authoritative statutory cap
+  const newspaperToShop = resolveEarnedLeaveCapDraftForPolicy({
+    establishmentType: 'shop',
+    ageCategory: 'adult',
+    currentCapInput: '',
+    currentCapIsCustom: false,
+    mode: 'transition',
+  });
+  assert.deepEqual(newspaperToShop, { capInput: '60', capIsCustom: false, statutoryCap: 60 });
+
+  // Adult -> Adolescent transitions
+  assert.deepEqual(
+    resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'factory',
+      ageCategory: 'adolescent',
+      currentCapInput: '40',
+      currentCapIsCustom: false,
+      mode: 'transition',
+    }),
+    { capInput: '60', capIsCustom: false, statutoryCap: 60 }
+  );
+  assert.deepEqual(
+    resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'shop',
+      ageCategory: 'adolescent',
+      currentCapInput: '60',
+      currentCapIsCustom: false,
+      mode: 'transition',
+    }),
+    { capInput: '80', capIsCustom: false, statutoryCap: 80 }
+  );
+  assert.deepEqual(
+    resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'road_transport',
+      ageCategory: 'adolescent',
+      currentCapInput: '40',
+      currentCapIsCustom: false,
+      mode: 'transition',
+    }),
+    { capInput: '', capIsCustom: false, statutoryCap: null }
+  );
+
+  // Adolescent -> Adult transitions
+  assert.deepEqual(
+    resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'factory',
+      ageCategory: 'adult',
+      currentCapInput: '60',
+      currentCapIsCustom: false,
+      mode: 'transition',
+    }),
+    { capInput: '40', capIsCustom: false, statutoryCap: 40 }
+  );
+  assert.deepEqual(
+    resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'road_transport',
+      ageCategory: 'adult',
+      currentCapInput: '',
+      currentCapIsCustom: false,
+      mode: 'transition',
+    }),
+    { capInput: '40', capIsCustom: false, statutoryCap: 40 }
+  );
+
+  // Explicit custom cap preserved across establishment & age transitions (including undefined-cap targets)
+  const customKept = resolveEarnedLeaveCapDraftForPolicy({
+    establishmentType: 'newspaper',
+    ageCategory: 'adolescent',
+    currentCapInput: '72',
+    currentCapIsCustom: true,
+    mode: 'transition',
+  });
+  assert.deepEqual(customKept, { capInput: '72', capIsCustom: true, statutoryCap: null });
+
+  const customSave = resolveEarnedLeaveCapForSave({
+    establishmentType: 'newspaper',
+    ageCategory: 'adolescent',
+    capInput: customKept.capInput,
+    capIsCustom: customKept.capIsCustom,
+    existingStoredCap: 40,
+  });
+  assert.deepEqual(customSave, { dbMaxCap: 72, capIsCustom: true, effectiveCapOrNull: 72 });
+
+  // Saving empty undefined-cap does NOT overwrite an existing valid stored custom cap with 40
+  const keepExistingOnEmptySave = resolveEarnedLeaveCapForSave({
+    establishmentType: 'custom',
+    ageCategory: 'adult',
+    capInput: '',
+    capIsCustom: false,
+    existingStoredCap: 75,
+  });
+  assert.deepEqual(keepExistingOnEmptySave, {
+    dbMaxCap: 75,
+    capIsCustom: false,
+    effectiveCapOrNull: null,
+  });
+
+  // Legacy provenance (null / undefined) preserved untouched across hydrate, transition, and save
+  for (const legacyFlag of [null, undefined] as const) {
+    const legacyHydrated = resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'newspaper',
+      ageCategory: 'adult',
+      currentCapInput: 65,
+      currentCapIsCustom: legacyFlag,
+      mode: 'hydrate',
+    });
+    assert.deepEqual(legacyHydrated, { capInput: '65', capIsCustom: legacyFlag, statutoryCap: null });
+
+    const legacyTrans = resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: 'road_transport',
+      ageCategory: 'adolescent',
+      currentCapInput: legacyHydrated.capInput,
+      currentCapIsCustom: legacyHydrated.capIsCustom,
+      mode: 'transition',
+    });
+    assert.deepEqual(legacyTrans, { capInput: '65', capIsCustom: legacyFlag, statutoryCap: null });
+
+    const legacySave = resolveEarnedLeaveCapForSave({
+      establishmentType: 'road_transport',
+      ageCategory: 'adolescent',
+      capInput: legacyTrans.capInput,
+      capIsCustom: legacyTrans.capIsCustom,
+      existingStoredCap: 65,
+    });
+    assert.deepEqual(legacySave, {
+      dbMaxCap: 65,
+      capIsCustom: legacyFlag,
+      effectiveCapOrNull: 65,
+    });
+  }
+
+  // Demo Mode normalization preserves undefined-cap semantics and never forces statutory 40
+  const demoBase: PersistedAppState = {
+    user: { id: DEMO_WORKER_ID, email: 'demo@example.com', role: 'worker', language_pref: 'en', public_user_id: null },
+    hasCompletedProfile: true,
+    registeredAccounts: [],
+    profile: { ...sampleProfile, id: DEMO_WORKER_ID },
+    attendance: [],
+    overtime: [],
+    leaves: [],
+    holidayEvents: [],
+    leaveRules: [],
+    leaveAdjustments: [],
+    leavePolicy: createDefaultLeavePolicySettings(),
+    paySlips: [],
+    companies: [],
+    grades: [sampleGrade],
+    helplines: [],
+    ads: [],
+    notifications: [],
+    dismissedNotificationIds: [],
+    readGlobalNotificationIds: [],
+    notificationPrefs: {
+      pushEnabled: false,
+      dailyLogReminder: false,
+      paydayAlert: false,
+      holidayCompAlert: false,
+    },
+    reminderTracker: {
+      lastDailyReminderDate: null,
+      lastSalaryReminderMonth: null,
+    },
+    holidayCompensationTarget: 0,
+  };
+  const demoHydrated = sanitizeDemoSnapshot(
+    {
+      ...demoBase,
+      leavePolicy: {
+        establishment_type: 'road_transport',
+        worker_age_category: 'adolescent',
+        weekly_off_day: 5,
+        earned_leave_divisor: 18,
+        earned_leave_max_cap: 70,
+        earned_leave_divisor_is_custom: false,
+        earned_leave_max_cap_is_custom: false,
+        maternity_entitlement_days: 120,
+        festival_holiday_entitlement_days: 13,
+        reserve_pending_balance: false,
+        allow_intentional_overlap: false,
+      },
+    },
+    demoBase,
+    'en',
+    '2026-12',
+    '2026-12-23'
+  );
+  assert.equal(demoHydrated.leavePolicy.earned_leave_max_cap_is_custom, false);
+  assert.equal(demoHydrated.leavePolicy.earned_leave_max_cap, 70); // untouched, NOT overwritten with 40
+  const demoRules = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: demoHydrated.leavePolicy,
+    referenceDateIso: '2026-12-23',
+  });
+  assert.equal(demoRules.find((r) => r.leave_type === 'annual')?.max_accumulation, 0);
+
+  // Static check: LeavesPage.tsx must NEVER call getDefaultEarnedLeaveCapForEstablishment()
+  const leavesPageSource = fs.readFileSync(path.resolve('src/pages/LeavesPage.tsx'), 'utf8');
+  assert.equal(leavesPageSource.includes('getDefaultEarnedLeaveCapForEstablishment'), false);
+  assert.match(leavesPageSource, /resolveEarnedLeaveCapDraftForPolicy\(/);
+  assert.match(leavesPageSource, /resolveEarnedLeaveCapForSave\(/);
+});
+
 

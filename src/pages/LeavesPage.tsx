@@ -54,7 +54,6 @@ import {
   doesLeaveOverlapYear,
   evaluateMaternityEligibility,
   getDefaultAccrualDivisorForEstablishment,
-  getDefaultEarnedLeaveCapForEstablishment,
   getHolidayEventTypeBadgeColor,
   getLeaveRecordDayCount,
   getLeaveRecordYear,
@@ -63,6 +62,8 @@ import {
   getTodayYearSafe,
   hasLegacyAdultFactoryElDivisorMismatch,
   isStatutoryEarnedLeaveCapDefined,
+  resolveEarnedLeaveCapDraftForPolicy,
+  resolveEarnedLeaveCapForSave,
   resolveEffectiveLeaveRules,
   validateHolidayEvent,
   validateLeaveApplication,
@@ -256,18 +257,25 @@ export const LeavesPage: React.FC = () => {
   const [ruleError, setRuleError] = useState('');
 
   // Policy draft state
+  const initialAgeCategory: WorkerAgeCategory =
+    leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult';
+  const initialCapDraft = resolveEarnedLeaveCapDraftForPolicy({
+    establishmentType: leavePolicy.establishment_type,
+    ageCategory: initialAgeCategory,
+    currentCapInput: leavePolicy.earned_leave_max_cap,
+    currentCapIsCustom: leavePolicy.earned_leave_max_cap_is_custom,
+    mode: 'hydrate',
+  });
   const [policyEst, setPolicyEst] = useState<EstablishmentType>(leavePolicy.establishment_type);
-  const [policyAgeCategory, setPolicyAgeCategory] = useState<WorkerAgeCategory>(
-    leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult'
-  );
+  const [policyAgeCategory, setPolicyAgeCategory] = useState<WorkerAgeCategory>(initialAgeCategory);
   const [policyWeeklyOff, setPolicyWeeklyOff] = useState<number>(leavePolicy.weekly_off_day);
   const [policyDivisor, setPolicyDivisor] = useState<string>(String(leavePolicy.earned_leave_divisor));
-  const [policyCap, setPolicyCap] = useState<string>(String(leavePolicy.earned_leave_max_cap));
+  const [policyCap, setPolicyCap] = useState<string>(initialCapDraft.capInput);
   const [policyDivisorIsCustom, setPolicyDivisorIsCustom] = useState<boolean | null | undefined>(
     leavePolicy.earned_leave_divisor_is_custom
   );
   const [policyCapIsCustom, setPolicyCapIsCustom] = useState<boolean | null | undefined>(
-    leavePolicy.earned_leave_max_cap_is_custom
+    initialCapDraft.capIsCustom
   );
   const [policyMaternityDays, setPolicyMaternityDays] = useState<string>(
     String(leavePolicy.maternity_entitlement_days)
@@ -284,15 +292,24 @@ export const LeavesPage: React.FC = () => {
 
   // Keep policy draft form synced when persisted leavePolicy hydrates or switches account
   React.useEffect(() => {
+    const nextAge: WorkerAgeCategory =
+      leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult';
+    const hydratedCap = resolveEarnedLeaveCapDraftForPolicy({
+      establishmentType: leavePolicy.establishment_type,
+      ageCategory: nextAge,
+      currentCapInput: leavePolicy.earned_leave_max_cap,
+      currentCapIsCustom: leavePolicy.earned_leave_max_cap_is_custom,
+      mode: 'hydrate',
+    });
     setPolicyEst(leavePolicy.establishment_type);
     setPolicyAgeCategory(
       leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult'
     );
     setPolicyWeeklyOff(leavePolicy.weekly_off_day);
     setPolicyDivisor(String(leavePolicy.earned_leave_divisor));
-    setPolicyCap(String(leavePolicy.earned_leave_max_cap));
+    setPolicyCap(hydratedCap.capInput);
     setPolicyDivisorIsCustom(leavePolicy.earned_leave_divisor_is_custom);
-    setPolicyCapIsCustom(leavePolicy.earned_leave_max_cap_is_custom);
+    setPolicyCapIsCustom(hydratedCap.capIsCustom);
     setPolicyMaternityDays(String(leavePolicy.maternity_entitlement_days));
     setPolicyFestivalDays(String(leavePolicy.festival_holiday_entitlement_days));
     setPolicyReservePending(leavePolicy.reserve_pending_balance);
@@ -857,14 +874,21 @@ export const LeavesPage: React.FC = () => {
     if (busy) return;
     setBusy(true);
     try {
+      const resolvedCapSave = resolveEarnedLeaveCapForSave({
+        establishmentType: policyEst,
+        ageCategory: policyAgeCategory,
+        capInput: policyCap,
+        capIsCustom: policyCapIsCustom,
+        existingStoredCap: leavePolicy.earned_leave_max_cap,
+      });
       await updateLeavePolicy({
         establishment_type: policyEst,
         worker_age_category: policyAgeCategory,
         weekly_off_day: policyWeeklyOff,
         earned_leave_divisor: Math.max(1, Number(policyDivisor) || 18),
-        earned_leave_max_cap: Math.max(1, Number(policyCap) || 40),
+        earned_leave_max_cap: resolvedCapSave.dbMaxCap,
         earned_leave_divisor_is_custom: policyDivisorIsCustom,
-        earned_leave_max_cap_is_custom: policyCapIsCustom,
+        earned_leave_max_cap_is_custom: resolvedCapSave.capIsCustom,
         maternity_entitlement_days: Math.max(1, Number(policyMaternityDays) || 120),
         festival_holiday_entitlement_days: Math.max(0, Number(policyFestivalDays) || 13),
         reserve_pending_balance: policyReservePending,
@@ -1671,9 +1695,16 @@ export const LeavesPage: React.FC = () => {
                         )
                       )
                     );
-                    setPolicyCap(String(getDefaultEarnedLeaveCapForEstablishment(est, policyAgeCategory)));
                     setPolicyDivisorIsCustom(false);
-                    setPolicyCapIsCustom(false);
+                    const nextCap = resolveEarnedLeaveCapDraftForPolicy({
+                      establishmentType: est,
+                      ageCategory: policyAgeCategory,
+                      currentCapInput: policyCap,
+                      currentCapIsCustom: policyCapIsCustom,
+                      mode: 'transition',
+                    });
+                    setPolicyCap(nextCap.capInput);
+                    setPolicyCapIsCustom(nextCap.capIsCustom);
                   }}
                   options={ESTABLISHMENT_TYPES.map((est) => ({
                     value: est,
@@ -1703,11 +1734,16 @@ export const LeavesPage: React.FC = () => {
                         )
                       )
                     );
-                    setPolicyCap(
-                      String(getDefaultEarnedLeaveCapForEstablishment(policyEst, nextAge))
-                    );
                     setPolicyDivisorIsCustom(false);
-                    setPolicyCapIsCustom(false);
+                    const nextCap = resolveEarnedLeaveCapDraftForPolicy({
+                      establishmentType: policyEst,
+                      ageCategory: nextAge,
+                      currentCapInput: policyCap,
+                      currentCapIsCustom: policyCapIsCustom,
+                      mode: 'transition',
+                    });
+                    setPolicyCap(nextCap.capInput);
+                    setPolicyCapIsCustom(nextCap.capIsCustom);
                   }}
                   options={[
                     { value: 'adult', label: t('leaves.age_adult') },
@@ -1758,9 +1794,15 @@ export const LeavesPage: React.FC = () => {
                   min={1}
                   max={366}
                   value={policyCap}
+                  placeholder={
+                    getStatutoryEarnedLeaveCapOrNull(policyEst, policyAgeCategory) !== null
+                      ? String(getStatutoryEarnedLeaveCapOrNull(policyEst, policyAgeCategory))
+                      : '∞'
+                  }
                   onChange={(e) => {
-                    setPolicyCap(e.target.value);
-                    setPolicyCapIsCustom(true);
+                    const nextVal = e.target.value;
+                    setPolicyCap(nextVal);
+                    setPolicyCapIsCustom(nextVal.trim() !== '');
                   }}
                   className="app-input w-full min-w-0 text-xs sm:text-sm tabular-nums"
                 />
