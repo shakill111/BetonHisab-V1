@@ -28,7 +28,11 @@ import {
   parseIsoDateParts,
   type ServiceTenure,
 } from './dateHelpers';
-import { isExtraWageHolidayDutyRecord, isOvertimeOnlyDutyRecord } from './fridayDutyEngine';
+import {
+  dedupeAttendanceByDate,
+  isExtraWageHolidayDutyRecord,
+  isOvertimeOnlyDutyRecord,
+} from './fridayDutyEngine';
 import {
   ACTIVE_LEAVE_STATUSES,
   DEFAULT_WEEKLY_OFF_DAY,
@@ -62,7 +66,7 @@ export const EXTENDED_EARNED_LEAVE_CAP_DAYS = 60; // BLA Sec. 117(5)(b) / commer
 export const MAX_EARNED_LEAVE_ACCUMULATION_DAYS = EXTENDED_EARNED_LEAVE_CAP_DAYS; // backward-compatible alias
 
 export function getDefaultEarnedLeaveDivisor(): EarnedLeaveDivisor {
-  return 18; // Statutory Bangladesh Labour Act Sec. 117 factory rule (1:18; 1:14 remains selectable)
+  return 14; // Bangladesh Labour (Amendment) Act, 2026 (Act No. 43 of 2026) Sec. 117(2)(a) factory default (1:18 selectable for pre-2026/commercial)
 }
 
 export function getDefaultEarnedLeaveCap(): EarnedLeaveMaxCap {
@@ -89,8 +93,8 @@ export interface EarnedLeaveCalcResult {
 
 /**
  * Calculates Earned (Annual) Leave days from present workdays under Bangladesh Labour Act Sec. 117:
- * - Statutory factory adult worker rule: 1 day per 18 days worked (Sec. 117(1))
- * - Optional policy override: 1 day per 14 days worked (selectable, pending confirmed Gazette enactment)
+ * - Factory adult worker rule effective 10 April 2026 (Act No. 43 of 2026, Sec. 117(2)(a)): 1 day per 14 days worked
+ * - Pre-2026 / commercial / shop / road transport rule: 1 day per 18 days worked (selectable)
  * - Statutory accumulation cap under Sec. 117(5): 40 days (Factory) or 60 days (Commercial / Refused Leave Sec. 117(7))
  */
 export function calculateEarnedLeaveFromAttendance(
@@ -104,7 +108,7 @@ export function calculateEarnedLeaveFromAttendance(
     0,
     Number.isFinite(params.takenAnnualLeaveDays ?? 0) ? (params.takenAnnualLeaveDays ?? 0) : 0
   );
-  const divisor: EarnedLeaveDivisor = params.divisor === 14 ? 14 : 18;
+  const divisor: EarnedLeaveDivisor = params.divisor === 18 ? 18 : 14;
   const maxCapDays = Math.max(1, params.maxCapDays ?? MAX_EARNED_LEAVE_ACCUMULATION_DAYS);
 
   const grossEarnedDays = Math.floor(safePresent / divisor);
@@ -770,7 +774,7 @@ export function reconcileAppDataForSettlement(params: {
       continue;
     }
 
-    const mAtt = attByMonth.get(ym) ?? [];
+    const mAtt = dedupeAttendanceByDate(attByMonth.get(ym) ?? []);
     const mOt = otByMonth.get(ym) ?? [];
     const hasActivityOrUnlockedSlip =
       mAtt.length > 0 || mOt.length > 0 || (slip && slip.locked === false);
@@ -846,9 +850,17 @@ export function reconcileAppDataForSettlement(params: {
     let mSnackNightPay = 0;
     if (mOt.length > 0) {
       for (const o of mOt) {
-        mOtHours += sanitizeNonNegativeNumber(o.hours, 0);
-        if (o.snack_bill) mSnackNightPay += snackRate;
-        if (o.night_bill) mSnackNightPay += nightRate;
+        const resolvedOt = resolveOvertimeEntryPurePay({
+          hours: o.hours,
+          hourlyOtRate,
+          snackBill: o.snack_bill,
+          nightBill: o.night_bill,
+          storedCalculatedAmount: o.calculated_amount,
+          snackRate,
+          nightRate,
+        });
+        mOtHours += resolvedOt.hours;
+        mSnackNightPay += resolvedOt.rowAllowances;
       }
     } else if (slip && slip.locked === false) {
       mOtHours = Math.max(0, slip.ot_hours ?? 0);

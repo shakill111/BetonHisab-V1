@@ -10,10 +10,14 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
+  aggregateMonthlyLeaveMetrics,
   calculateDailyEarningBreakdown,
   calculateDailyTotalEarned,
+  calculateGrossFromGrade,
   calculateHourlyOtRate,
   calculateMonthlyPayroll,
+  calculatePresentDaysForMonth,
+  countCompletedHolidayAdjustments,
   resolveOvertimeEntryPurePay,
   roundCurrency,
   sanitizeNonNegativeNumber,
@@ -26,11 +30,18 @@ import {
 } from './finalSettlementEngine';
 import {
   calculateAuthoritativeEarnedLeave,
+  computeLeaveBalanceForRule,
   countEligibleWorkedDaysForEarnedLeave,
+  countFestivalHolidayDutiesInMonth,
+  createDefaultLeavePolicySettings,
+  evaluateMaternityEligibility,
+  getDefaultAccrualDivisorForEstablishment,
   resolveEffectiveLeaveRules,
 } from './leaveHolidayEngine';
 import { buildPaySlipMonthSummaries, calculateMonthSalary } from './salaryEngine';
 import { buildYearlyReportData } from './yearlyReportEngine';
+import { OFFICIAL_2023_GRADES, WAGE_SCHEDULES_METADATA } from '../data/rmgReference';
+import { LABOR_LAWS } from '../data/infoHubData';
 
 const GRADE_2_2026: WageGrade = {
   id: 'grade-2',
@@ -65,7 +76,7 @@ const BASE_PROFILE: WorkerProfile = {
 const BASE_POLICY: LeavePolicySettings = {
   establishment_type: 'factory',
   weekly_off_day: 5,
-  earned_leave_divisor: 18,
+  earned_leave_divisor: 14,
   earned_leave_max_cap: 40,
   maternity_entitlement_days: 120,
   festival_holiday_entitlement_days: 13,
@@ -430,8 +441,16 @@ test('calculateAuthoritativeEarnedLeave rejects missing or invalid joinDate when
   assert.equal(invalidJoin.grossAccruedDays, 0);
 });
 
-test('finalSettlementEngine defaults to 18-day divisor, flags deductionsExceedEarnings, and excludes OT-only duties from loggedWorkingDays', () => {
-  assert.equal(getDefaultEarnedLeaveDivisor(), 18);
+test('finalSettlementEngine defaults to 14-day factory divisor (18 selectable), flags deductionsExceedEarnings, and excludes OT-only duties from loggedWorkingDays', () => {
+  assert.equal(getDefaultEarnedLeaveDivisor(), 14);
+  assert.equal(
+    calculateEarnedLeaveFromAttendance({ presentDays: 28, maxCapDays: 40 }).divisor,
+    14
+  );
+  assert.equal(
+    calculateEarnedLeaveFromAttendance({ presentDays: 28, maxCapDays: 40 }).grossEarnedDays,
+    2
+  );
 
   const el18 = calculateEarnedLeaveFromAttendance({ presentDays: 36, divisor: 18, maxCapDays: 40 });
   const el14 = calculateEarnedLeaveFromAttendance({ presentDays: 36, divisor: 14, maxCapDays: 40 });
@@ -752,4 +771,425 @@ test('cross-module parity: SalaryPage, YearlyReport, and Settlement agree on OT,
   assert.equal(aprilUnpaid.snackNightPay, 50);
   assert.equal(aprilUnpaid.holidayDutyBonus, expectedHolidayBonus);
   assert.equal(aprilUnpaid.paidApprovedLeaveDays, 1);
+});
+
+test('Phase 3: duplicate attendance records on the same date are deduplicated across all payroll engines', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'dup-1',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-03',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+    },
+    {
+      id: 'dup-2',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-03',
+      status: 'present',
+      note: 'duplicate sync',
+      is_holiday_adjustment: false,
+    },
+    {
+      id: 'dup-hol-1',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-27',
+      status: 'holiday_duty',
+      note: '',
+      is_holiday_adjustment: false,
+    },
+    {
+      id: 'dup-hol-2',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-27',
+      status: 'holiday_duty',
+      note: 'duplicate holiday',
+      is_holiday_adjustment: false,
+    },
+    {
+      id: 'dup-adj-1',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-10',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: true,
+    },
+    {
+      id: 'dup-adj-2',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-10',
+      status: 'present',
+      note: 'dup adj',
+      is_holiday_adjustment: true,
+    },
+    {
+      id: 'ot-only-att',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-28',
+      status: 'absent',
+      note: 'OT only on festival day',
+      is_holiday_adjustment: false,
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'ot-only-row',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-28',
+      hours: 3,
+      snack_bill: false,
+      night_bill: false,
+      calculated_amount: 0,
+      duty_type: 'overtime_duty',
+    },
+  ];
+  const holidayEvents: HolidayEvent[] = [
+    {
+      id: 'fh-1',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-27',
+      name_en: 'Eid Festival',
+      name_bn: 'ঈদ উৎসব',
+      event_type: 'festival_holiday',
+      status: 'active',
+      effective_year: 2026,
+      is_paid: true,
+      note: '',
+    },
+    {
+      id: 'fh-2',
+      user_id: BASE_PROFILE.id,
+      date: '2026-05-28',
+      name_en: 'Eid Festival Day 2',
+      name_bn: 'ঈদ উৎসব ২য় দিন',
+      event_type: 'festival_holiday',
+      status: 'active',
+      effective_year: 2026,
+      is_paid: true,
+      note: '',
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    monthYear: '2026-05',
+    profile: BASE_PROFILE,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+    holidayEvents,
+  });
+  const salary = calculateMonthSalary(BASE_PROFILE.id, 5, 2026, {
+    profile: BASE_PROFILE,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+    holidayEvents,
+  });
+  const settlement = reconcileAppDataForSettlement({
+    userId: BASE_PROFILE.id,
+    joinDate: '2026-01-01',
+    separationDate: '2026-05-31',
+    profile: BASE_PROFILE,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+    leaves: [],
+    paySlips: [],
+    holidayEvents,
+  });
+
+  // Duplicate rows count once; OT-only duty on 2026-05-28 is excluded from festival holiday duty count
+  assert.equal(calculatePresentDaysForMonth(attendance, '2026-05'), 3);
+  assert.equal(countCompletedHolidayAdjustments(attendance, '2026-05'), 1);
+  assert.equal(
+    countFestivalHolidayDutiesInMonth(attendance, holidayEvents, '2026-05', overtime),
+    1
+  );
+  assert.equal(payroll.unadjustedHolidayDutyDays, 1);
+  assert.equal(payroll.festivalHolidayDutyDays, 1);
+  assert.equal(salary.presentDays, 3);
+  assert.equal(salary.holidayDutyBonus, payroll.holidayDutyBonus);
+  assert.equal(salary.festivalHolidayDutyDays, 1);
+  assert.equal(settlement.unpaid.unpaidMonths[0].holidayDutyBonus, payroll.holidayDutyBonus);
+});
+
+test('Phase 3: overlapping leave dates cap at 1.0/day, preserve complementary half-days, and honor all 7 leave statuses', () => {
+  const leaves: LeaveRequest[] = [
+    {
+      id: 'l-paid-1',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-02',
+      end_date: '2026-06-03',
+      status: 'approved',
+      reason: 'Overlap 1',
+    },
+    {
+      id: 'l-paid-dup',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-02',
+      end_date: '2026-06-02',
+      status: 'taken',
+      reason: 'Overlap 2',
+    },
+    {
+      id: 'l-half-am',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-04',
+      end_date: '2026-06-04',
+      day_portion: 'first_half',
+      status: 'partially_taken',
+      reason: 'Morning half',
+    },
+    {
+      id: 'l-half-pm',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-04',
+      end_date: '2026-06-04',
+      day_portion: 'second_half',
+      status: 'approved',
+      reason: 'Afternoon half',
+    },
+    {
+      id: 'l-unpaid-overlap-paid',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'unpaid',
+      start_date: '2026-06-03',
+      end_date: '2026-06-03',
+      status: 'approved',
+      reason: 'Same date as paid leave',
+    },
+    {
+      id: 'l-unpaid-absent',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'unpaid',
+      start_date: '2026-06-07',
+      end_date: '2026-06-07',
+      status: 'approved',
+      reason: 'Already absent',
+    },
+    {
+      id: 'l-unpaid-valid',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'unpaid',
+      start_date: '2026-06-08',
+      end_date: '2026-06-08',
+      status: 'taken',
+      reason: 'Valid LWP',
+    },
+    {
+      id: 'l-draft',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-10',
+      end_date: '2026-06-10',
+      status: 'draft',
+      reason: 'Draft',
+    },
+    {
+      id: 'l-pending',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-11',
+      end_date: '2026-06-11',
+      status: 'pending',
+      reason: 'Pending',
+    },
+    {
+      id: 'l-rejected',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-12',
+      end_date: '2026-06-12',
+      status: 'rejected',
+      reason: 'Rejected',
+    },
+    {
+      id: 'l-cancelled',
+      user_id: BASE_PROFILE.id,
+      leave_type: 'casual',
+      start_date: '2026-06-13',
+      end_date: '2026-06-13',
+      status: 'cancelled',
+      reason: 'Cancelled',
+    },
+  ];
+
+  const metrics = aggregateMonthlyLeaveMetrics({
+    leaves,
+    userId: BASE_PROFILE.id,
+    monthYear: '2026-06',
+    absentDateSet: new Set(['2026-06-07']),
+  });
+  // Paid dates: 02 (1), 03 (1), 04 (0.5 + 0.5 = 1) => 3.0 days
+  // Unpaid dates: 03 blocked by paid, 07 blocked by absent, 08 valid => 1.0 day
+  assert.equal(metrics.paidLeaveDays, 3);
+  assert.equal(metrics.unpaidLeaveDays, 1);
+
+  const casualRule = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: BASE_POLICY,
+  }).find((r) => r.leave_type === 'casual')!;
+
+  const casualBalance = computeLeaveBalanceForRule({
+    rule: casualRule,
+    year: 2026,
+    leaves,
+    adjustments: [],
+    reservePendingBalance: false,
+    joinDate: '2023-01-01',
+    asOfDate: '2026-06-30',
+  });
+  assert.equal(casualBalance.used_leave, 3);
+  assert.equal(casualBalance.pending_leave, 1);
+  assert.equal(casualBalance.rejected_leave, 1);
+  assert.equal(casualBalance.cancelled_leave, 1);
+  assert.equal(casualBalance.remaining_balance, 7);
+
+  const reservedBalance = computeLeaveBalanceForRule({
+    rule: casualRule,
+    year: 2026,
+    leaves,
+    adjustments: [],
+    reservePendingBalance: true,
+    joinDate: '2023-01-01',
+    asOfDate: '2026-06-30',
+  });
+  assert.equal(reservedBalance.remaining_balance, 6);
+});
+
+test('Phase 3: Act No. 43 of 2026 effective-date boundaries for Earned Leave and Maternity Leave', () => {
+  const defaultPolicy = createDefaultLeavePolicySettings();
+  assert.equal(defaultPolicy.earned_leave_divisor, 14);
+  assert.equal(defaultPolicy.maternity_entitlement_days, 120);
+  assert.equal(defaultPolicy.festival_holiday_entitlement_days, 13);
+
+  assert.equal(getDefaultAccrualDivisorForEstablishment('factory'), 14);
+  assert.equal(getDefaultAccrualDivisorForEstablishment('commercial_industrial'), 18);
+  assert.equal(getDefaultAccrualDivisorForEstablishment('shop'), 18);
+  assert.equal(getDefaultAccrualDivisorForEstablishment('road_transport'), 18);
+  assert.equal(getDefaultAccrualDivisorForEstablishment('tea_plantation'), 22);
+  assert.equal(getDefaultAccrualDivisorForEstablishment('newspaper'), 11);
+
+  const preAmendmentAnnual = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: defaultPolicy,
+    referenceDateIso: '2026-04-09',
+  }).find((r) => r.leave_type === 'annual')!;
+  assert.equal(preAmendmentAnnual.id, 'rule-annual-2006');
+  assert.equal(preAmendmentAnnual.accrual_rate, 18);
+
+  const postAmendmentAnnual = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: defaultPolicy,
+    referenceDateIso: '2026-04-10',
+  }).find((r) => r.leave_type === 'annual')!;
+  assert.equal(postAmendmentAnnual.id, 'rule-annual-2026');
+  assert.equal(postAmendmentAnnual.accrual_rate, 14);
+
+  const preMaternity = resolveEffectiveLeaveRules({
+    year: 2025,
+    policy: defaultPolicy,
+    referenceDateIso: '2025-11-16',
+  }).find((r) => r.leave_type === 'maternity')!;
+  assert.equal(preMaternity.annual_entitlement, 112);
+
+  const postMaternity = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: defaultPolicy,
+    referenceDateIso: '2026-04-10',
+  }).find((r) => r.leave_type === 'maternity')!;
+  assert.equal(postMaternity.annual_entitlement, 120);
+
+  assert.equal(
+    evaluateMaternityEligibility({
+      joinDate: '2025-10-15',
+      referenceDate: '2026-04-10',
+      gender: 'female',
+    }).serviceEligible,
+    false
+  );
+  assert.equal(
+    evaluateMaternityEligibility({
+      joinDate: '2025-10-01',
+      referenceDate: '2026-04-10',
+      gender: 'female',
+    }).serviceEligible,
+    true
+  );
+
+  const maternityHubItem = LABOR_LAWS.find((item) => item.id === 'maternity-leave');
+  assert.ok(maternityHubItem);
+  assert.match(maternityHubItem.title_en, /120 Days/i);
+  assert.match(maternityHubItem.summary_en, /60 days before and 60 days after/i);
+  assert.match(maternityHubItem.title_bn, /১২০ দিন/);
+});
+
+test('Phase 3: calculateMonthlyPayroll preserves historical stored OT rate and strips embedded allowances', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'hist-1',
+      user_id: BASE_PROFILE.id,
+      date: '2026-02-01',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+    },
+  ];
+  // Current profile rate = (11200+1500)/208*2 = 122.12; historical OT stored at 100/hr * 2h = 200
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'hist-ot',
+      user_id: BASE_PROFILE.id,
+      date: '2026-02-01',
+      hours: 2,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 200,
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    monthYear: '2026-02',
+    profile: BASE_PROFILE,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+  });
+  const salary = calculateMonthSalary(BASE_PROFILE.id, 2, 2026, {
+    profile: BASE_PROFILE,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+  });
+
+  assert.equal(payroll.otAmount, 200);
+  assert.equal(payroll.otAmount, salary.otAmount);
+  assert.equal(payroll.otBillsPay, 50);
+  assert.equal(payroll.otBillsPay, salary.allowances);
+});
+
+test('Phase 3: OFFICIAL_2023_GRADES matches Dec 20, 2023 Gazette and rmg-2026 stays board_finalized_sro_pending', () => {
+  const expectedTotals = [15035, 14273, 13550, 12500];
+  const expectedBasics = [8390, 7882, 7400, 6700];
+  const expectedOtRates = [80.67, 75.79, 71.15, 64.42];
+
+  assert.equal(OFFICIAL_2023_GRADES.length, 4);
+  for (let i = 0; i < 4; i++) {
+    const g = OFFICIAL_2023_GRADES[i];
+    assert.equal(g.basic_wage, expectedBasics[i]);
+    assert.equal(calculateGrossFromGrade(g), expectedTotals[i]);
+    assert.equal(g.default_ot_rate, expectedOtRates[i]);
+    assert.equal(calculateHourlyOtRate(g.basic_wage), expectedOtRates[i]);
+  }
+
+  assert.equal(
+    WAGE_SCHEDULES_METADATA['rmg-2026'].verification_status,
+    'board_finalized_sro_pending'
+  );
+  assert.equal(WAGE_SCHEDULES_METADATA['rmg-2023'].verification_status, 'gazetted_verified');
 });

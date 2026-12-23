@@ -22,7 +22,12 @@ import {
   getTodayIsoDate,
   parseIsoDateParts,
 } from './dateHelpers';
-import { isGeneralDutyRecord, isOvertimeOnlyDutyRecord, isValidIsoDateString } from './fridayDutyEngine';
+import {
+  dedupeAttendanceByDate,
+  isGeneralDutyRecord,
+  isOvertimeOnlyDutyRecord,
+  isValidIsoDateString,
+} from './fridayDutyEngine';
 
 export const ACTIVE_LEAVE_STATUSES: ReadonlySet<LeaveStatus> = new Set([
   'approved',
@@ -44,7 +49,7 @@ export function createDefaultLeavePolicySettings(): LeavePolicySettings {
   return {
     establishment_type: 'factory',
     weekly_off_day: DEFAULT_WEEKLY_OFF_DAY,
-    earned_leave_divisor: 18,
+    earned_leave_divisor: 14,
     earned_leave_max_cap: 40,
     maternity_entitlement_days: 120,
     festival_holiday_entitlement_days: 13,
@@ -114,6 +119,32 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
     verification_note_bn: 'প্রতি পঞ্জিকা বর্ষে ১৪ দিন সবেতন; সাধারণত নিবন্ধিত চিকিৎসকের সনদ প্রয়োজন। পরবর্তী বছরে জমা হয় না।',
   },
   {
+    id: 'rule-annual-2026',
+    leave_type: 'annual',
+    label_en: 'Earned / Annual Leave (EL)',
+    label_bn: 'অর্জিত / বাৎসরিক ছুটি (EL)',
+    source_type: 'statutory',
+    is_paid: true,
+    annual_entitlement: 0,
+    accrual_method: 'per_workday',
+    accrual_rate: 14,
+    min_service_months: 12,
+    carry_forward_allowed: true,
+    max_accumulation: 40,
+    encashment_eligible: true,
+    requires_medical_doc: false,
+    partial_day_allowed: true,
+    effective_from: '2026-04-10',
+    effective_to: null,
+    is_active: true,
+    establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
+    legal_source: 'Bangladesh Labour (Amendment) Act, 2026 (Act No. 43 of 2026)',
+    legal_section: 'Sec. 117(2)(a) & Sec. 119',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Effective 10 April 2026 (Act No. 43 of 2026): Factory adult Earned Leave accrues at 1 day per 14 workdays after 1 year continuous service (cap 40d; 60d commercial/refused under Sec. 117(7)). Commercial/shop/road transport remain 1:18, tea plantation 1:22, newspaper 1:11. All rates remain editable.',
+    verification_note_bn: '১০ এপ্রিল ২০২৬ থেকে কার্যকর (২০২৬ সনের ৪৩ নং আইন): ১ বছর চাকরির পর কারখানার প্রাপ্তবয়স্ক শ্রমিকরা প্রতি ১৪ কর্মদিবসে ১ দিন অর্জিত ছুটি পান (সর্বোচ্চ ৪০ দিন; বাণিজ্যিক/বাতিলকৃত ৬০ দিন)। বাণিজ্যিক/দোকান/পরিবহন ১:১৮, চা-বাগান ১:২২ ও সংবাদপত্র ১:১১। সব হার প্রয়োজনে পরিবর্তনযোগ্য।',
+  },
+  {
     id: 'rule-annual-2006',
     leave_type: 'annual',
     label_en: 'Earned / Annual Leave (EL)',
@@ -130,14 +161,14 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
     requires_medical_doc: false,
     partial_day_allowed: true,
     effective_from: '2006-10-11',
-    effective_to: null,
+    effective_to: '2026-04-09',
     is_active: true,
     establishment_types: ['factory', 'commercial_industrial', 'shop', 'road_transport', 'tea_plantation', 'newspaper'],
-    legal_source: 'Bangladesh Labour Act, 2006 & 2025/2026 Amendments',
+    legal_source: 'Bangladesh Labour Act, 2006 (Pre-2026 Amendment)',
     legal_section: 'Sec. 117 & Sec. 119',
-    verification_status: 'unverified',
-    verification_note_en: 'Standard BLA 2006 adult rule: 1 day per 18 workdays (factory/commercial/shop/transport), 1:22 (tea plantation), 1:11 (newspaper) after 1 year continuous service. Cap 40d (factory) or 60d (commercial/refused). Some 2025/2026 sources reference 1:14 for factories—kept configurable until Gazette text is verified.',
-    verification_note_bn: 'মূল শ্রম আইন ২০০৬ অনুযায়ী ১ বছর চাকরির পর প্রতি ১৮ কর্মদিবসে ১ দিন (চা-বাগান ২২, সংবাদপত্র ১১)। কারখানায় সর্বোচ্চ ৪০ দিন, বাণিজ্যিক/বাতিলকৃত ৬০ দিন। ২০২৫/২০২৬ সংশোধনীতে কিছু সূত্রে কারখানার জন্য ১৪ দিনের কথা থাকায় এটি পরিবর্তনযোগ্য রাখা হয়েছে।',
+    verification_status: 'secondary_verified_pending_gazette',
+    verification_note_en: 'Pre-amendment BLA 2006 rule (through 9 April 2026): 1 day per 18 workdays (factory/commercial/shop/transport), 1:22 (tea plantation), 1:11 (newspaper) after 1 year continuous service. Cap 40d (factory) or 60d (commercial/refused).',
+    verification_note_bn: 'সংশোধন-পূর্ব ২০০৬ শ্রম আইন (৯ এপ্রিল ২০২৬ পর্যন্ত): ১ বছর চাকরির পর প্রতি ১৮ কর্মদিবসে ১ দিন (কারখানা/বাণিজ্যিক/দোকান/পরিবহন), চা-বাগান ১:২২ ও সংবাদপত্র ১:১১। সর্বোচ্চ ৪০ দিন (কারখানা) বা ৬০ দিন (বাণিজ্যিক/বাতিলকৃত)।',
   },
   {
     id: 'rule-maternity-2026',
@@ -301,11 +332,12 @@ export function getDefaultAccrualDivisorForEstablishment(
   establishmentType: EstablishmentType
 ): number {
   switch (establishmentType) {
+    case 'factory':
+      return 14;
     case 'tea_plantation':
       return 22;
     case 'newspaper':
       return 11;
-    case 'factory':
     case 'commercial_industrial':
     case 'shop':
     case 'road_transport':
@@ -425,10 +457,12 @@ export function resolveEffectiveLeaveRules(params: {
 
     // Apply policy overrides cleanly for forward years or explicit user policy
     if (rule.leave_type === 'annual') {
-      rule.accrual_rate =
-        policy.earned_leave_divisor > 0
-          ? policy.earned_leave_divisor
-          : getDefaultAccrualDivisorForEstablishment(policy.establishment_type);
+      if (compareIsoDates(refDate, '2026-04-10') >= 0) {
+        rule.accrual_rate =
+          policy.earned_leave_divisor > 0
+            ? policy.earned_leave_divisor
+            : getDefaultAccrualDivisorForEstablishment(policy.establishment_type);
+      }
       rule.max_accumulation =
         policy.earned_leave_max_cap > 0
           ? policy.earned_leave_max_cap
@@ -772,6 +806,7 @@ export function computeLeaveBalanceForRule(params: {
   let approvedDays = 0;
   let rejectedDays = 0;
   let cancelledDays = 0;
+  const activeWeightByDate = new Map<string, number>();
 
   for (const lv of leaves) {
     if (!matchesRule(lv)) continue;
@@ -780,14 +815,20 @@ export function computeLeaveBalanceForRule(params: {
 
     switch (lv.status) {
       case 'approved':
-        approvedDays += daysInYear;
-        usedDays += daysInYear;
-        break;
       case 'taken':
-      case 'partially_taken':
-        approvedDays += daysInYear;
-        usedDays += daysInYear;
+      case 'partially_taken': {
+        const dates = expandLeaveDates(lv);
+        const isHalf =
+          dates.length === 1 &&
+          (lv.day_portion === 'first_half' || lv.day_portion === 'second_half');
+        const weight = isHalf ? 0.5 : 1;
+        for (const d of dates) {
+          if (compareIsoDates(d, yearStart) < 0 || compareIsoDates(d, yearEnd) > 0) continue;
+          const prev = activeWeightByDate.get(d) ?? 0;
+          activeWeightByDate.set(d, Math.min(1, Math.round((prev + weight) * 100) / 100));
+        }
         break;
+      }
       case 'pending':
         pendingDays += daysInYear;
         break;
@@ -802,6 +843,13 @@ export function computeLeaveBalanceForRule(params: {
         break;
     }
   }
+
+  for (const w of activeWeightByDate.values()) {
+    approvedDays += w;
+    usedDays += w;
+  }
+  approvedDays = Math.round(approvedDays * 100) / 100;
+  usedDays = Math.round(usedDays * 100) / 100;
 
   let openingBalance = 0;
   let carryForward = 0;
@@ -1390,7 +1438,8 @@ export function getHolidayEventTypeBadgeColor(eventType: HolidayEventType): stri
 export function countFestivalHolidayDutiesInMonth(
   attendance: AttendanceRecord[],
   holidayEvents: HolidayEvent[],
-  monthYear: string
+  monthYear: string,
+  overtime: OvertimeRecord[] = []
 ): number {
   const festivalDates = new Set(
     holidayEvents
@@ -1403,12 +1452,23 @@ export function countFestivalHolidayDutiesInMonth(
       .map((h) => h.date)
   );
   if (festivalDates.size === 0) return 0;
-  return attendance.filter(
+
+  const otByDate = new Map<string, OvertimeRecord>();
+  for (const o of overtime) {
+    if (o?.date && o.date.startsWith(monthYear)) {
+      otByDate.set(o.date, o);
+    }
+  }
+
+  const uniqueAtt = dedupeAttendanceByDate(
+    attendance.filter((a) => a.date.startsWith(monthYear))
+  );
+  return uniqueAtt.filter(
     (a) =>
-      a.date.startsWith(monthYear) &&
       a.status !== 'absent' &&
       !a.is_holiday_adjustment &&
-      festivalDates.has(a.date)
+      festivalDates.has(a.date) &&
+      !isOvertimeOnlyDutyRecord(otByDate.get(a.date), a)
   ).length;
 }
 

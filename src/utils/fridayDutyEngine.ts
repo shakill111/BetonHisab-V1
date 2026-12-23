@@ -425,3 +425,17 @@ export function buildApprovedLeaveDateSet(
   }
   return result;
 }
+
+/**
+ * Deduplicates attendance records by ISO date (latest record wins for identical dates)
+ * while preserving insertion order of unique dates. Records missing a date are skipped.
+ */
+export function dedupeAttendanceByDate(records: AttendanceRecord[]): AttendanceRecord[] {
+  const byDate = new Map<string, AttendanceRecord>();
+  for (const row of records) {
+    if (!row?.date) continue;
+    byDate.set(row.date, row);
+  }
+  return Array.from(byDate.values());
+}
+

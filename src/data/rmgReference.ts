@@ -169,40 +169,40 @@ export const RMG_2026_GRADES: WageGrade[] = [
   },
 ];
 
-// Official 2023 Bangladesh RMG Minimum Wage Gazette (Effective December 2023)
+// Official Dec 20, 2023 Bangladesh RMG Minimum Wage Gazette (Effective Dec 1, 2023)
 export const OFFICIAL_2023_GRADES: WageGrade[] = [
   {
     id: 'grade-1',
     grade_name: 'Grade 1 — Senior Master / Quality Inspector',
     grade_name_bn: 'গ্রেড ১ — সিনিয়র মাস্টার / কোয়ালিটি ইন্সপেক্টর',
-    basic_wage: 8200,
-    house_rent: 4100,
+    basic_wage: 8390,
+    house_rent: 4195,
     medical: 750,
     conveyance: 450,
     food: 1250,
-    default_ot_rate: 78.85,
+    default_ot_rate: 80.67,
   },
   {
     id: 'grade-2',
     grade_name: 'Grade 2 — Senior Sewing / Knitting Operator',
     grade_name_bn: 'গ্রেড ২ — সিনিয়র সুইং / নিটিং অপারেটর',
-    basic_wage: 7750,
-    house_rent: 3875,
+    basic_wage: 7882,
+    house_rent: 3941,
     medical: 750,
     conveyance: 450,
     food: 1250,
-    default_ot_rate: 74.52,
+    default_ot_rate: 75.79,
   },
   {
     id: 'grade-3',
     grade_name: 'Grade 3 — Junior Operator / Ironman',
     grade_name_bn: 'গ্রেড ৩ — জুনিয়র অপারেটর / আয়রনম্যান',
-    basic_wage: 7250,
-    house_rent: 3625,
+    basic_wage: 7400,
+    house_rent: 3700,
     medical: 750,
     conveyance: 450,
     food: 1250,
-    default_ot_rate: 69.71,
+    default_ot_rate: 71.15,
   },
   {
     id: 'grade-4',

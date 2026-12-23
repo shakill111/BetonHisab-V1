@@ -489,7 +489,7 @@
     "invalidDates": "End date must be on or after start date.",
     "reasonRequired": "Please enter a short reason for your leave.",
     "quotaInfoTitle": "Bangladesh Labour Act Leave & Holiday Rules",
-    "quotaInfoBody": "Reference defaults (all configurable): Casual 10d (Sec. 115, no CF), Sick 14d (Sec. 116, medical doc generally required), Earned Leave (Sec. 117 — 1:18 standard BLA 2006; some 2025/2026 sources cite 1:14 for factories, kept editable until Gazette verified), Maternity 120d (Sec. 46 amended; legacy 112d editable), and Festival Holidays 13d (Sec. 118 amended; legacy 11d editable).",
+    "quotaInfoBody": "Reference defaults (all configurable): Casual 10d (Sec. 115, no CF), Sick 14d (Sec. 116, medical doc generally required), Earned Leave (Sec. 117(2)(a) — 1:14 factory default from 10 April 2026 under Act No. 43 of 2026; 1:18 pre-2026 / commercial / shop / road transport), Maternity 120d (Sec. 46 amended; legacy 112d editable), and Festival Holidays 13d (Sec. 118 amended; legacy 11d editable).",
     "annualRuleInfoTitle": "Leave Carry-Forward, Cap & Advance Pay",
     "annualRuleInfoBody": "Under Sec. 117, Earned Leave accumulates up to 40 days (factory) or 60 days (commercial/refused leave Sec. 117(7)) and is encashable upon separation. Four or more consecutive approved Earned Leave days entitle advance leave wages (Sec. 119).",
     "selectYear": "Select Year",

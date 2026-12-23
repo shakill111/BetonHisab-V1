@@ -337,7 +337,7 @@ export const LeavesPage: React.FC = () => {
       joinDate: profile.join_date,
       asOfDate: asOfDateForYear,
       eligibleWorkedDays,
-      divisor: annualRule?.accrual_rate || leavePolicy.earned_leave_divisor || 18,
+      divisor: annualRule?.accrual_rate || leavePolicy.earned_leave_divisor || 14,
       maxAccumulationCap: annualRule?.max_accumulation || leavePolicy.earned_leave_max_cap || 40,
       minServiceMonths: annualRule?.min_service_months ?? 12,
       openingBalance: annualAdjs
@@ -665,7 +665,7 @@ export const LeavesPage: React.FC = () => {
       await updateLeavePolicy({
         establishment_type: policyEst,
         weekly_off_day: policyWeeklyOff,
-        earned_leave_divisor: Math.max(1, Number(policyDivisor) || 18),
+        earned_leave_divisor: Math.max(1, Number(policyDivisor) || 14),
         earned_leave_max_cap: Math.max(1, Number(policyCap) || 40),
         maternity_entitlement_days: Math.max(1, Number(policyMaternityDays) || 120),
         festival_holiday_entitlement_days: Math.max(0, Number(policyFestivalDays) || 13),

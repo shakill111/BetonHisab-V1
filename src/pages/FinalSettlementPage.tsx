@@ -289,7 +289,7 @@ export const FinalSettlementPage: React.FC = () => {
     ]
   );
 
-  // Earned Leave Auto-Calculator State (Default statutory divisor: 18 days; 14 days selectable, 40 days factory ceiling)
+  // Earned Leave Auto-Calculator State (Default factory divisor: 14 days under Act No. 43 of 2026; 18 days selectable, 40 days factory ceiling)
   const [leaveDivisor, setLeaveDivisor] = useState<EarnedLeaveDivisor>(
     () => initialPrefs.leaveDivisor ?? getDefaultEarnedLeaveDivisor()
   );

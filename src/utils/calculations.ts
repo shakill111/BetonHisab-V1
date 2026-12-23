@@ -7,6 +7,7 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
+  dedupeAttendanceByDate,
   isExtraWageHolidayDutyRecord,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
@@ -150,8 +151,8 @@ export function aggregateMonthlyLeaveMetrics(params: {
   unpaidLeaveDays: number;
 } {
   const { leaves, userId, monthYear, absentDateSet } = params;
-  let paidLeaveDays = 0;
-  let unpaidLeaveDays = 0;
+  const paidByDate = new Map<string, number>();
+  const unpaidByDate = new Map<string, number>();
 
   for (const lv of leaves) {
     if (userId && lv.user_id && lv.user_id !== userId) continue;
@@ -163,11 +164,28 @@ export function aggregateMonthlyLeaveMetrics(params: {
     for (const d of dates) {
       if (!d.startsWith(monthYear)) continue;
       if (lv.leave_type === 'unpaid') {
-        if (!absentDateSet.has(d)) unpaidLeaveDays += weight;
+        if (!absentDateSet.has(d)) {
+          const prev = unpaidByDate.get(d) ?? 0;
+          unpaidByDate.set(d, Math.min(1, roundCurrency(prev + weight)));
+        }
       } else {
-        paidLeaveDays += weight;
+        const prev = paidByDate.get(d) ?? 0;
+        paidByDate.set(d, Math.min(1, roundCurrency(prev + weight)));
       }
     }
+  }
+
+  let paidLeaveDays = 0;
+  for (const w of paidByDate.values()) {
+    paidLeaveDays += w;
+  }
+
+  // Never double-count paid + unpaid weight above 1.0 on the same calendar date
+  let unpaidLeaveDays = 0;
+  for (const [d, w] of unpaidByDate.entries()) {
+    const paidW = paidByDate.get(d) ?? 0;
+    const allowedUnpaid = Math.max(0, roundCurrency(1 - paidW));
+    unpaidLeaveDays += Math.min(w, allowedUnpaid);
   }
 
   return {
@@ -353,7 +371,8 @@ export function countCompletedHolidayAdjustments(
   attendance: AttendanceRecord[],
   monthYear?: string
 ): number {
-  return attendance.filter(
+  const uniqueAtt = dedupeAttendanceByDate(attendance);
+  return uniqueAtt.filter(
     (a) => a.is_holiday_adjustment && (!monthYear || a.date.startsWith(monthYear))
   ).length;
 }
@@ -459,9 +478,10 @@ export function calculateMonthlyPayroll(params: {
   } = params;
 
   const profileId = profile.id;
-  const monthAttendance = attendance.filter(
+  const rawMonthAttendance = attendance.filter(
     (a) => (!profileId || !a.user_id || a.user_id === profileId) && a.date.startsWith(monthYear)
   );
+  const monthAttendance = dedupeAttendanceByDate(rawMonthAttendance);
   const monthOvertime = overtime.filter(
     (o) => (!profileId || !o.user_id || o.user_id === profileId) && o.date.startsWith(monthYear)
   );
@@ -517,16 +537,17 @@ export function calculateMonthlyPayroll(params: {
       generalDutyOtHours += hrs;
     }
 
-    const daily = calculateDailyOtAmount({
-      hours: hrs,
+    const resolved = resolveOvertimeEntryPurePay({
+      hours: Math.min(16, hrs),
       hourlyOtRate,
       snackBill: entry.snack_bill,
       nightBill: entry.night_bill,
-      snackAmount: snackRate,
-      nightAmount: nightRate,
+      storedCalculatedAmount: entry.calculated_amount,
+      snackRate,
+      nightRate,
     });
-    otPayOnly += daily.otPay;
-    otBillsPay += daily.allowancePay;
+    otPayOnly += resolved.pureOtPay;
+    otBillsPay += resolved.rowAllowances;
   }
 
   totalOtHours = roundCurrency(totalOtHours);
@@ -558,7 +579,8 @@ export function calculateMonthlyPayroll(params: {
   const festivalHolidayDutyDays = countFestivalHolidayDutiesInMonth(
     monthAttendance,
     holidayEvents,
-    monthYear
+    monthYear,
+    monthOvertime
   );
 
   // Legacy unadjusted holiday/Friday duty adds 1 day of statutory wage (Basic + DA) per duty day (on top of monthly gross)
@@ -700,10 +722,11 @@ export function calculateLifetimeOtSummary(params: {
 }
 
 export function calculatePresentDaysForMonth(attendance: AttendanceRecord[], monthYear: string): number {
-  return attendance.filter(
-    (a) =>
-      a.date.startsWith(monthYear) &&
-      (a.status === 'present' || a.status === 'friday_duty' || a.status === 'holiday_duty')
+  const uniqueMonthAtt = dedupeAttendanceByDate(
+    attendance.filter((a) => a.date.startsWith(monthYear))
+  );
+  return uniqueMonthAtt.filter(
+    (a) => a.status === 'present' || a.status === 'friday_duty' || a.status === 'holiday_duty'
   ).length;
 }
 

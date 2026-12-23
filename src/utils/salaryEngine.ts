@@ -17,6 +17,7 @@ import {
   sanitizeNonNegativeNumber,
 } from './calculations';
 import {
+  dedupeAttendanceByDate,
   isExtraWageHolidayDutyRecord,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
@@ -117,8 +118,8 @@ export function calculateMonthSalary(
     dearnessAllowance
   );
 
-  const monthAttendance = attendance.filter(
-    (a) => a.user_id === userId && a.date.startsWith(monthYear)
+  const monthAttendance = dedupeAttendanceByDate(
+    attendance.filter((a) => a.user_id === userId && a.date.startsWith(monthYear))
   );
   const monthOvertime = overtime.filter(
     (o) => o.user_id === userId && o.date.startsWith(monthYear)
@@ -206,7 +207,8 @@ export function calculateMonthSalary(
   const festivalHolidayDutyDays = countFestivalHolidayDutiesInMonth(
     monthAttendance,
     holidayEvents,
-    monthYear
+    monthYear,
+    monthOvertime
   );
 
   const cleanAdvance = roundCurrency(sanitizeNonNegativeNumber(advanceDeduction, 0));
