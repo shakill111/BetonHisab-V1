@@ -79,6 +79,8 @@ export interface AppUser {
   email: string;
   role: UserRole;
   language_pref: LanguagePref;
+  /** Permanent immutable 9-digit BetonHisab ID for real registered users. Absent/null for Demo or legacy unhydrated sessions. */
+  public_user_id?: string | null;
 }
 
 export interface Company {

@@ -73,6 +73,11 @@ import {
   parseProfileMeta,
 } from '../utils/profileHydrationHelpers';
 import {
+  fetchUserRowWithPublicIdFallback,
+  normalizePublicUserId,
+  resolveHydratedPublicUserId,
+} from '../utils/publicUserId';
+import {
   type DemoTransitionController,
   type PersistedAppState,
   APP_STATE_STORAGE_KEY,
@@ -250,10 +255,16 @@ function loadInitialState(): InitialLoadResult {
           .map((n) => (n.is_global && readGlobalSet.has(n.id) ? { ...n, is_read: true } : n))
       : defaultState.notifications;
 
+    const isParsedDemoUser = isDemoUserId(parsed.user?.id);
     const sanitizedUser: AppUser | null = parsed.user
       ? {
           ...parsed.user,
           role: 'worker',
+          public_user_id: normalizePublicUserId(parsed.user.public_user_id, {
+            isDemo: isParsedDemoUser,
+            supabaseUserId: parsed.user.id,
+            workerId: parsed.profile?.worker_id,
+          }),
         }
       : null;
 
@@ -700,17 +711,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const [
           { data: existingProfile },
-          { data: userRow },
+          userRowResult,
           { data: compData },
           { data: gradeData },
           { data: helplineData },
         ] = await Promise.all([
           sb.from('profiles').select('*').eq('id', uid).maybeSingle(),
-          sb.from('users').select('role, is_banned, language_pref').eq('id', uid).maybeSingle(),
+          fetchUserRowWithPublicIdFallback(
+            {
+              selectUserRow: async (columns, targetUid) =>
+                sb.from('users').select(columns).eq('id', targetUid).maybeSingle(),
+            },
+            uid
+          ),
           sb.from('companies').select('*'),
           sb.from('grades').select('*'),
           sb.from('helplines').select('*'),
         ]);
+        const userRow = userRowResult.userRow;
 
         if (!active || !isFreshAuthEpoch(hydrateEpoch, authEpochRef.current)) return;
         if (userRow?.is_banned) {
@@ -854,6 +872,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               role: resolvedRole,
               language_pref:
                 (userRow?.language_pref as LanguagePref) ?? prev.user?.language_pref ?? language,
+              public_user_id: resolveHydratedPublicUserId({
+                isDemo: isDemoUserId(uid),
+                supabaseUserId: uid,
+                workerId: nextProfile.worker_id,
+                existingLocalId: isSameUser ? prev.user?.public_user_id : null,
+                dbPublicUserId: userRow?.public_user_id,
+                untrustedMetadataId:
+                  userMetadata && typeof userMetadata === 'object'
+                    ? (userMetadata as Record<string, unknown>).public_user_id
+                    : undefined,
+              }),
             },
             hasCompletedProfile: hasProfile,
             profile: nextProfile,
@@ -1204,11 +1233,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const uid = data.user.id;
       const meta = parseProfileMeta(data.user.user_metadata);
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', uid)
-        .maybeSingle();
+      const [{ data: prof }, userRowResult] = await Promise.all([
+        supabase.from('profiles').select('*').eq('id', uid).maybeSingle(),
+        fetchUserRowWithPublicIdFallback(
+          {
+            selectUserRow: async (columns, targetUid) =>
+              supabase!.from('users').select(columns).eq('id', targetUid).maybeSingle(),
+          },
+          uid
+        ),
+      ]);
+      const userRow = userRowResult.userRow;
 
       if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
         return { hasProfile: false, role: 'worker' };
@@ -1233,7 +1268,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         return {
           ...baseState,
-          user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
+          user: {
+            id: uid,
+            email: cleanEmail,
+            role: 'worker',
+            language_pref: (userRow?.language_pref as LanguagePref) ?? language,
+            public_user_id: resolveHydratedPublicUserId({
+              isDemo: isDemoUserId(uid),
+              supabaseUserId: uid,
+              workerId: nextProfile.worker_id,
+              existingLocalId:
+                isSameUser && !isDemoUserId(prev.user?.id) ? prev.user?.public_user_id : null,
+              dbPublicUserId: userRow?.public_user_id,
+              untrustedMetadataId:
+                data.user.user_metadata && typeof data.user.user_metadata === 'object'
+                  ? (data.user.user_metadata as Record<string, unknown>).public_user_id
+                  : undefined,
+            }),
+          },
           hasCompletedProfile: hasProfile,
           profile: nextProfile,
         };
@@ -1284,6 +1336,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       completedProfileUidRef.current = null;
       profileMutationSeqRef.current += 1;
 
+      let assignedPublicUserId: string | null = null;
       try {
         const { error: userRowError } = await supabase.from('users').upsert(
           {
@@ -1297,8 +1350,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (userRowError) {
           console.warn('public.users upsert warning during signup:', userRowError.message);
         }
+        const userRowRes = await fetchUserRowWithPublicIdFallback(
+          {
+            selectUserRow: async (columns, targetUid) =>
+              supabase!.from('users').select(columns).eq('id', targetUid).maybeSingle(),
+          },
+          uid
+        );
+        assignedPublicUserId = resolveHydratedPublicUserId({
+          isDemo: false,
+          supabaseUserId: uid,
+          existingLocalId: null,
+          dbPublicUserId: userRowRes.userRow?.public_user_id,
+        });
       } catch {
-        // Allow onboarding to proceed even if public.users upsert fails momentarily
+        // Allow onboarding to proceed even if public.users upsert/read fails momentarily
       }
 
       if (!isFreshAuthEpoch(startEpoch, authEpochRef.current)) {
@@ -1307,7 +1373,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setState((prev) => ({
         ...buildCleanSignedOutState(prev),
-        user: { id: uid, email: cleanEmail, role: 'worker', language_pref: language },
+        user: {
+          id: uid,
+          email: cleanEmail,
+          role: 'worker',
+          language_pref: language,
+          public_user_id: assignedPublicUserId,
+        },
         hasCompletedProfile: false,
         profile: {
           ...createBlankProfile(uid),

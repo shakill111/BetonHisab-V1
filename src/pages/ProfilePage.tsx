@@ -73,6 +73,7 @@ import {
   isValidEmailAddress,
 } from '../utils/passwordStrength';
 import { getWageGradeRankTheme } from '../utils/wageGradeRank';
+import { isValidPublicUserId } from '../utils/publicUserId';
 
 
 
@@ -893,6 +894,7 @@ export const ProfilePage: React.FC = () => {
             gradeName={gradeName}
             language={language}
             isDemo={isDemoAccount}
+            publicUserId={!isDemoAccount ? user?.public_user_id ?? null : null}
             onUpdatePhoto={async (photoUrl) => {
               try {
                 await updateProfile({ photo_url: photoUrl });
@@ -941,6 +943,17 @@ export const ProfilePage: React.FC = () => {
                 <dt className="text-xs font-bold text-[var(--text-muted)]">{t('profile.fullNameLabel')}</dt>
                 <dd className="text-right font-bold text-[var(--text-primary)]">{profile.full_name}</dd>
               </div>
+
+              {!isDemoAccount && isValidPublicUserId(user?.public_user_id) && (
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-xs font-bold text-[var(--text-muted)]">
+                    {t('profile.betonHisabIdLabel')}
+                  </dt>
+                  <dd className="text-right text-xs font-extrabold tracking-wider text-accent-neon tabular-nums">
+                    {user.public_user_id}
+                  </dd>
+                </div>
+              )}
 
               {user?.email && (
                 <div className="flex items-center justify-between gap-4 py-2.5">

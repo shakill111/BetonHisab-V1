@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { resolveDesignationLabel } from '../data/rmgReference';
 import type { LanguagePref, WorkerProfile } from '../types/rmg';
 import { formatDateLocalized, toBengaliDigits } from '../utils/dateHelpers';
+import { isValidPublicUserId } from '../utils/publicUserId';
 
 interface DigitalIdCardProps {
   profile: WorkerProfile;
@@ -13,6 +14,7 @@ interface DigitalIdCardProps {
   gradeName: string;
   language: LanguagePref;
   isDemo?: boolean;
+  publicUserId?: string | null;
   onUpdatePhoto?: (photoUrl: string) => Promise<void>;
 }
 
@@ -65,10 +67,12 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
   gradeName,
   language,
   isDemo = false,
+  publicUserId,
   onUpdatePhoto,
 }) => {
   const { t } = useTranslation();
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const validPublicUserId = !isDemo && isValidPublicUserId(publicUserId) ? publicUserId : null;
 
   const qrMatrix = useMemo(
     () => buildQrMatrix(`${profile.worker_id}-${profile.full_name}`),
@@ -241,6 +245,12 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
               </span>
             )}
           </div>
+          {validPublicUserId && (
+            <p className="mt-0.5 text-[11px] font-semibold text-white/85 tabular-nums tracking-wide">
+              {t('profile.betonHisabIdLabel')}:{' '}
+              <span className="font-extrabold text-[#B8FF35]">{validPublicUserId}</span>
+            </p>
+          )}
           <p className="mt-0.5 text-xs font-bold text-[#B8FF35] tabular-nums">
             {designationLabel} · {displayWorkerId}
           </p>

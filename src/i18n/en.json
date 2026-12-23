@@ -662,6 +662,7 @@
   "profile": {
     "title": "Worker Profile",
     "fullNameLabel": "Full Name",
+    "betonHisabIdLabel": "BetonHisab ID",
     "workerId": "Worker ID",
     "factory": "My Factory",
     "branch": "Unit / Branch",

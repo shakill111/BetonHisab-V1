@@ -662,6 +662,7 @@
   "profile": {
     "title": "শ্রমিক প্রোফাইল",
     "fullNameLabel": "শ্রমিকের পূর্ণ নাম",
+    "betonHisabIdLabel": "বেতন হিসাব আইডি",
     "workerId": "শ্রমিক আইডি",
     "factory": "আমার কারখানা",
     "branch": "ইউনিট / শাখা",

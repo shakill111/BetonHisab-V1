@@ -313,6 +313,7 @@ export function sanitizeDemoSnapshot(
       email: DEMO_WORKER_EMAIL,
       role: 'worker',
       language_pref: resolvedLang,
+      public_user_id: null,
     },
     hasCompletedProfile:
       typeof parsedObj.hasCompletedProfile === 'boolean' ? parsedObj.hasCompletedProfile : true,
@@ -1105,6 +1106,7 @@ export function buildDemoSessionState(
       email: DEMO_WORKER_EMAIL,
       role: 'worker',
       language_pref: language,
+      public_user_id: null,
     },
     hasCompletedProfile: true,
     registeredAccounts: [],
