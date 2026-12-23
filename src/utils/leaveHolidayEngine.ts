@@ -24,8 +24,11 @@ import {
   parseIsoDateParts,
 } from './dateHelpers';
 import {
+  belongsToOwner,
   dedupeAttendanceByDate,
+  groupOvertimeByDate,
   isGeneralDutyRecord,
+  isOvertimeOnlyDutyForDate,
   isOvertimeOnlyDutyRecord,
   isValidIsoDateString,
 } from './fridayDutyEngine';
@@ -307,18 +310,37 @@ export const STATUTORY_LEAVE_RULE_DEFAULTS: LeaveCategoryRule[] = [
 ];
 
 /**
+ * Effective date for Bangladesh Labour (Amendment) Act, 2026 (Act No. 43 of 2026)
+ * adolescent factory Earned Leave divisor change (1:15 pre-amendment -> 1:14 on/after).
+ */
+export const ADOLESCENT_FACTORY_EL_AMENDMENT_DATE = '2026-04-10';
+
+/**
  * Authoritative statutory Earned Leave accrual divisor under BLA Sec. 117(1) (adult)
  * and Sec. 117(2) (adolescent). Defaults strictly to 'adult' so adult workers are never
  * silently given the adolescent rate.
+ *
+ * Date-aware rule for adolescent factory workers:
+ * - Strictly before 2026-04-10 (when valid referenceDateIso is supplied): 1:15 (BLA 2006 Sec. 117(2))
+ * - On or after 2026-04-10 (or current-rule default): 1:14 (2026 amendment reference, editable)
  */
 export function getDefaultAccrualDivisorForEstablishment(
   establishmentType: EstablishmentType,
-  ageCategory: WorkerAgeCategory = 'adult'
+  ageCategory: WorkerAgeCategory = 'adult',
+  referenceDateIso?: string
 ): number {
   if (ageCategory === 'adolescent') {
     switch (establishmentType) {
-      case 'factory':
-        return 14; // Sec. 117(2) factory adolescent (note: BLA 2006 text cites 1:15; 2026 Act refs cite 1:14 — editable)
+      case 'factory': {
+        if (
+          referenceDateIso &&
+          isValidIsoDateString(referenceDateIso) &&
+          compareIsoDates(referenceDateIso, ADOLESCENT_FACTORY_EL_AMENDMENT_DATE) < 0
+        ) {
+          return 15; // Pre-2026-04-10 BLA 2006 Sec. 117(2) adolescent factory divisor
+        }
+        return 14; // On/after 2026-04-10 Act No. 43 of 2026 reference (editable)
+      }
       case 'commercial_industrial':
       case 'shop':
         return 14; // Sec. 117(2)(b)
@@ -410,7 +432,8 @@ export function getDefaultEarnedLeaveCapForEstablishment(
  *   silently replaced; exposes `needsElDefaultReview` if a legacy adult factory row holds 14.
  */
 export function normalizeLoadedLeavePolicy(
-  raw?: Partial<LeavePolicySettings> | null
+  raw?: Partial<LeavePolicySettings> | null,
+  referenceDateIso?: string
 ): LeavePolicySettings {
   const defaults = createDefaultLeavePolicySettings();
   if (!raw) return defaults;
@@ -427,7 +450,11 @@ export function normalizeLoadedLeavePolicy(
   const est = merged.establishment_type ?? 'factory';
 
   if (merged.earned_leave_divisor_is_custom === false) {
-    merged.earned_leave_divisor = getDefaultAccrualDivisorForEstablishment(est, ageCategory);
+    merged.earned_leave_divisor = getDefaultAccrualDivisorForEstablishment(
+      est,
+      ageCategory,
+      referenceDateIso
+    );
   }
   if (merged.earned_leave_max_cap_is_custom === false) {
     merged.earned_leave_max_cap = getDefaultEarnedLeaveCapForEstablishment(est, ageCategory);
@@ -559,7 +586,8 @@ export function resolveEffectiveLeaveRules(params: {
       const ageCategory: WorkerAgeCategory = policy.worker_age_category ?? 'adult';
       const statutoryDivisor = getDefaultAccrualDivisorForEstablishment(
         policy.establishment_type,
-        ageCategory
+        ageCategory,
+        refDate
       );
       const statutoryCap = getDefaultEarnedLeaveCapForEstablishment(
         policy.establishment_type,
@@ -669,6 +697,7 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
   joinDate?: string;
   asOfDate: string;
   weeklyOffDay?: number;
+  ownerUserId?: string | null;
 }): number {
   const {
     attendance,
@@ -678,15 +707,14 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
     joinDate,
     asOfDate,
     weeklyOffDay = DEFAULT_WEEKLY_OFF_DAY,
+    ownerUserId,
   } = params;
 
-  const otByDate = new Map<string, OvertimeRecord>();
-  for (const ot of overtime) {
-    if (ot.date) otByDate.set(ot.date, ot);
-  }
+  const otEntriesByDate = groupOvertimeByDate(overtime, { ownerUserId });
 
   const nonWorkingHolidayDates = new Set<string>();
   for (const h of holidayEvents) {
+    if (!belongsToOwner(h.user_id, ownerUserId)) continue;
     if (h.status === 'cancelled') continue;
     if (
       h.event_type === 'government_holiday' ||
@@ -702,6 +730,7 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
 
   const unpaidLeaveDates = new Set<string>();
   for (const lv of leaves) {
+    if (!belongsToOwner(lv.user_id, ownerUserId)) continue;
     if (lv.leave_type !== 'unpaid') continue;
     if (!ACTIVE_LEAVE_STATUSES.has(lv.status)) continue;
     for (const d of expandLeaveDates(lv)) {
@@ -710,7 +739,9 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
   }
 
   const eligibleDates = new Set<string>();
-  const uniqueAttendance = dedupeAttendanceByDate(attendance);
+  const uniqueAttendance = dedupeAttendanceByDate(attendance, {
+    ownerUserId: ownerUserId || undefined,
+  });
   for (const att of uniqueAttendance) {
     if (!isValidIsoDateString(att.date)) continue;
     if (joinDate && isValidIsoDateString(joinDate) && compareIsoDates(att.date, joinDate) < 0) {
@@ -722,9 +753,8 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
     if (att.status === 'absent') continue;
     if (att.is_holiday_adjustment) continue;
     if (unpaidLeaveDates.has(att.date)) continue;
-    // Skip pure OT-only records if mis-attached
-    const ot = otByDate.get(att.date);
-    if (isOvertimeOnlyDutyRecord(ot, att)) continue;
+    // Check deduplicated multi-entry OT records without overwriting split-shift entries
+    if (isOvertimeOnlyDutyForDate(otEntriesByDate.get(att.date), att)) continue;
 
     // General Duty counts as a normal eligible worked day
     if (isGeneralDutyRecord(att)) {
@@ -907,6 +937,7 @@ export function computeLeaveBalanceForRule(params: {
   eligibleWorkedDaysForYear?: number;
   joinDate?: string;
   asOfDate?: string;
+  ownerUserId?: string | null;
 }): LeaveBalanceSnapshot {
   const {
     rule,
@@ -917,6 +948,7 @@ export function computeLeaveBalanceForRule(params: {
     eligibleWorkedDaysForYear = 0,
     joinDate,
     asOfDate = `${year}-12-31`,
+    ownerUserId,
   } = params;
 
   const yearStart = `${year}-01-01`;
@@ -935,6 +967,7 @@ export function computeLeaveBalanceForRule(params: {
   const activeWeightByDate = new Map<string, number>();
 
   for (const lv of leaves) {
+    if (!belongsToOwner(lv.user_id, ownerUserId)) continue;
     if (!matchesRule(lv)) continue;
     const daysInYear = countLeaveDaysInRange(lv, yearStart, yearEnd);
     if (daysInYear <= 0) continue;
@@ -984,6 +1017,7 @@ export function computeLeaveBalanceForRule(params: {
   let encashment = 0;
 
   for (const adj of adjustments) {
+    if (!belongsToOwner(adj.user_id, ownerUserId)) continue;
     if (adj.leave_year !== year) continue;
     const adjMatch =
       rule.leave_type === 'custom'
@@ -1124,6 +1158,7 @@ export function computeAllLeaveBalances(params: {
   policy: LeavePolicySettings;
   joinDate?: string;
   asOfDate?: string;
+  ownerUserId?: string | null;
 }): LeaveBalanceSnapshot[] {
   const {
     rules,
@@ -1136,6 +1171,7 @@ export function computeAllLeaveBalances(params: {
     policy,
     joinDate,
     asOfDate = `${year}-12-31`,
+    ownerUserId,
   } = params;
 
   const eligibleWorkedDaysForYear = countEligibleWorkedDaysForEarnedLeave({
@@ -1146,6 +1182,7 @@ export function computeAllLeaveBalances(params: {
     joinDate,
     asOfDate,
     weeklyOffDay: policy.weekly_off_day,
+    ownerUserId,
   });
 
   return rules.map((rule) =>
@@ -1158,6 +1195,7 @@ export function computeAllLeaveBalances(params: {
       eligibleWorkedDaysForYear,
       joinDate,
       asOfDate,
+      ownerUserId,
     })
   );
 }
@@ -1565,12 +1603,14 @@ export function countFestivalHolidayDutiesInMonth(
   attendance: AttendanceRecord[],
   holidayEvents: HolidayEvent[],
   monthYear: string,
-  overtime: OvertimeRecord[] = []
+  overtime: OvertimeRecord[] = [],
+  ownerUserId?: string | null
 ): number {
   const festivalDates = new Set(
     holidayEvents
       .filter(
         (h) =>
+          belongsToOwner(h.user_id, ownerUserId) &&
           h.status !== 'cancelled' &&
           h.event_type === 'festival_holiday' &&
           h.date.startsWith(monthYear)
@@ -1579,22 +1619,21 @@ export function countFestivalHolidayDutiesInMonth(
   );
   if (festivalDates.size === 0) return 0;
 
-  const otByDate = new Map<string, OvertimeRecord>();
-  for (const o of overtime) {
-    if (o?.date && o.date.startsWith(monthYear)) {
-      otByDate.set(o.date, o);
-    }
-  }
+  const otEntriesByDate = groupOvertimeByDate(
+    overtime.filter((o) => o?.date && o.date.startsWith(monthYear)),
+    { ownerUserId }
+  );
 
   const uniqueAtt = dedupeAttendanceByDate(
-    attendance.filter((a) => a.date.startsWith(monthYear))
+    attendance.filter((a) => a.date.startsWith(monthYear)),
+    { ownerUserId: ownerUserId || undefined }
   );
   return uniqueAtt.filter(
     (a) =>
       a.status !== 'absent' &&
       !a.is_holiday_adjustment &&
       festivalDates.has(a.date) &&
-      !isOvertimeOnlyDutyRecord(otByDate.get(a.date), a)
+      !isOvertimeOnlyDutyForDate(otEntriesByDate.get(a.date), a)
   ).length;
 }
 

@@ -8,6 +8,7 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
+  MONTHLY_PAYROLL_MODES,
   belongsToOwner,
   computeMonthlyPayrollCore,
   type AttendanceBonusMode,
@@ -101,6 +102,7 @@ export function calculateMonthSalary(
   const safeMonth = Math.max(1, Math.min(12, Math.round(month)));
   const monthYear = `${year}-${String(safeMonth).padStart(2, '0')}`;
 
+  const preset = MONTHLY_PAYROLL_MODES.monthly_payslip_settlement;
   const core = computeMonthlyPayrollCore({
     monthYear,
     userId,
@@ -110,14 +112,17 @@ export function calculateMonthSalary(
     overtime,
     leaves,
     holidayEvents,
-    salaryBaseMode: sources.salaryBaseMode ?? 'profile_then_grade',
-    attendanceBonusMode: sources.attendanceBonusMode ?? 'zero_absence_and_min_present',
-    attendanceBonusMinPresentDays: sources.attendanceBonusMinPresentDays ?? 26,
-    attendanceBonusFallback: 300,
-    deductAbsence: sources.deductAbsence ?? false,
-    dailyWageDivisor: sources.dailyWageDivisor ?? 30,
+    salaryBaseMode: sources.salaryBaseMode ?? preset.salaryBaseMode,
+    attendanceBonusMode: sources.attendanceBonusMode ?? preset.attendanceBonusMode,
+    attendanceBonusMinPresentDays:
+      sources.attendanceBonusMinPresentDays ?? preset.attendanceBonusMinPresentDays,
+    attendanceBonusFallback: preset.attendanceBonusFallback,
+    deductAbsence: sources.deductAbsence ?? preset.deductAbsence,
+    dailyWageDivisor: sources.dailyWageDivisor ?? preset.dailyWageDivisor,
     maxPayableDailyOtHours:
-      sources.maxPayableDailyOtHours === undefined ? null : sources.maxPayableDailyOtHours,
+      sources.maxPayableDailyOtHours === undefined
+        ? preset.maxPayableDailyOtHours
+        : sources.maxPayableDailyOtHours,
     manualTargetBonus,
     advanceDeduction,
     otherDeduction,

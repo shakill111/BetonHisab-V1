@@ -1117,11 +1117,13 @@
     "loggedWorkedDaysToast": "Loaded {{days}} worked days from your tenure attendance & payslip logs.",
     "leaveDivisor": {
       "18": "Adult Default: 1 per 18 days",
+      "15": "Adolescent (Pre-2026-04-10): 1 per 15",
       "14": "Adolescent (Sec. 117(2)): 1 per 14"
     },
     "leaveCap": {
       "40": "Factory Ordinary Cap: 40d",
-      "60": "Tea / Shop / Commercial: 60d"
+      "60": "Tea / Shop / Commercial: 60d",
+      "80": "Adolescent Shop / Commercial: 80d"
     },
     "totalWorkedDaysLabel": "Total Worked Days",
     "takenEarnedLeaveLabel": "Earned Leave Taken (Days)",

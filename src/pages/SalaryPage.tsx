@@ -9,7 +9,7 @@ import { PaySlipView, type PaySlipDisplayData } from '../components/PaySlipView'
 import { SkeletonLoader } from '../components/SkeletonLoader';
 import { useApp } from '../context/AppContext';
 import { resolveDesignationLabel } from '../data/rmgReference';
-import { roundCurrency } from '../utils/calculations';
+import { belongsToOwner, roundCurrency } from '../utils/calculations';
 import { buildPaySlipMonthSummaries, calculateMonthSalary } from '../utils/salaryEngine';
 import {
   formatCurrencyBDT,
@@ -109,19 +109,20 @@ export const SalaryPage: React.FC = () => {
   const slipByMonth = useMemo(() => {
     const map = new Map<string, (typeof paySlips)[number]>();
     for (const s of paySlips) {
+      if (!belongsToOwner(s.user_id, activeUserId)) continue;
       map.set(s.month_year, s);
     }
     return map;
-  }, [paySlips]);
+  }, [activeUserId, paySlips]);
 
   const activeMonthHasLogs = useMemo(() => {
     if (!activeMonthYear) return false;
     return (
       attendance.some(
-        (a) => (!a.user_id || a.user_id === activeUserId) && a.date.startsWith(activeMonthYear)
+        (a) => belongsToOwner(a.user_id, activeUserId) && a.date.startsWith(activeMonthYear)
       ) ||
       overtime.some(
-        (o) => (!o.user_id || o.user_id === activeUserId) && o.date.startsWith(activeMonthYear)
+        (o) => belongsToOwner(o.user_id, activeUserId) && o.date.startsWith(activeMonthYear)
       )
     );
   }, [activeMonthYear, activeUserId, attendance, overtime]);

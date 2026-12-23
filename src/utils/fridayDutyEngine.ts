@@ -485,32 +485,56 @@ export function dedupeAttendanceByDate(
 }
 
 /**
- * Deduplicates overtime records without discarding legitimate multiple entries on the same date.
+ * Strict record ownership check shared across payroll, leave, holiday, payslip, and settlement engines.
+ * When `expectedUserId` is non-empty, excludes BOTH foreign AND missing/empty `user_id` records.
+ * When `expectedUserId` is empty/undefined (standalone unscoped fixture call), allows rows.
+ */
+export function belongsToOwner(
+  recordUserId: string | null | undefined,
+  expectedUserId?: string | null
+): boolean {
+  if (!expectedUserId) return true;
+  if (typeof recordUserId !== 'string' || recordUserId.trim().length === 0) return false;
+  return recordUserId === expectedUserId;
+}
+
+/**
+ * Deterministically deduplicates overtime records without discarding legitimate multiple entries on the same date.
  * - Drops foreign/missing user_id records when `ownerUserId` is provided.
- * - Deduplicates exact duplicate IDs (keeps richer/later ID deterministically).
- * - Deduplicates exact identical payload duplicates on the same date/shift signature.
- * - Preserves separate legitimate OT entries on the same date with distinct IDs and signatures.
+ * - Sorts deterministically before deduplicating so surviving records never depend on input array order.
+ * - Deduplicates exact duplicate IDs.
+ * - Deduplicates exact identical payload duplicates on the same date/shift signature (even with different IDs).
+ * - Preserves separate legitimate split-shift OT entries on the same date with distinct signatures.
  */
 export function dedupeOvertimeRecords(
   records: OvertimeRecord[],
-  options?: { ownerUserId?: string }
+  options?: { ownerUserId?: string | null }
 ): OvertimeRecord[] {
   const ownerUserId = options?.ownerUserId;
-  const seenIds = new Map<string, OvertimeRecord>();
+  const seenIds = new Set<string>();
   const seenSignatures = new Set<string>();
   const result: OvertimeRecord[] = [];
 
-  // Sort deterministically by date, start time, id so output never depends on array order
-  const filtered = records.filter((row) => {
-    if (!row?.date) return false;
-    if (ownerUserId && row.user_id !== ownerUserId) return false;
-    return true;
-  });
+  const filtered = records
+    .filter((row) => {
+      if (!row?.date) return false;
+      if (!belongsToOwner(row.user_id, ownerUserId)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const dateCmp = a.date.localeCompare(b.date);
+      if (dateCmp !== 0) return dateCmp;
+      const startCmp = (a.overtime_start_time ?? '').localeCompare(b.overtime_start_time ?? '');
+      if (startCmp !== 0) return startCmp;
+      const endCmp = (a.overtime_end_time ?? '').localeCompare(b.overtime_end_time ?? '');
+      if (endCmp !== 0) return endCmp;
+      return (a.id ?? '').localeCompare(b.id ?? '');
+    });
 
   for (const row of filtered) {
     if (row.id) {
       if (seenIds.has(row.id)) continue;
-      seenIds.set(row.id, row);
+      seenIds.add(row.id);
     }
     const sig = [
       row.user_id ?? '',
@@ -528,6 +552,40 @@ export function dedupeOvertimeRecords(
   }
 
   return result;
+}
+
+/**
+ * Deduplicates overtime records and groups all valid entries by ISO date so multi-entry
+ * / split-shift days never overwrite each other during eligibility or accrual checks.
+ */
+export function groupOvertimeByDate(
+  records: OvertimeRecord[],
+  options?: { ownerUserId?: string | null }
+): Map<string, OvertimeRecord[]> {
+  const deduped = dedupeOvertimeRecords(records, options);
+  const grouped = new Map<string, OvertimeRecord[]>();
+  for (const row of deduped) {
+    const existing = grouped.get(row.date);
+    if (existing) {
+      existing.push(row);
+    } else {
+      grouped.set(row.date, [row]);
+    }
+  }
+  return grouped;
+}
+
+/**
+ * Checks whether a date's deduplicated overtime entries represent pure OT-only duty
+ * (without discarding legitimate multi-entry / split-shift records).
+ */
+export function isOvertimeOnlyDutyForDate(
+  otEntries: OvertimeRecord[] | undefined,
+  att?: AttendanceRecord | null
+): boolean {
+  if (!otEntries || otEntries.length === 0) return false;
+  if (att && att.status !== 'absent') return false;
+  return otEntries.some((entry) => isOvertimeOnlyDutyRecord(entry, att));
 }
 
 

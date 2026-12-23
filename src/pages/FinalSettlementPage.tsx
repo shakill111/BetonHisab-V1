@@ -139,10 +139,10 @@ function readSettlementPrefs(userId?: string): PersistedSettlementPrefs {
     ) {
       prefs.leaveEncashmentWageBase = parsed.leaveEncashmentWageBase;
     }
-    if (parsed.leaveDivisor === 14 || parsed.leaveDivisor === 18) {
+    if (parsed.leaveDivisor === 14 || parsed.leaveDivisor === 15 || parsed.leaveDivisor === 18) {
       prefs.leaveDivisor = parsed.leaveDivisor;
     }
-    if (parsed.leaveMaxCap === 40 || parsed.leaveMaxCap === 60) {
+    if (parsed.leaveMaxCap === 40 || parsed.leaveMaxCap === 60 || parsed.leaveMaxCap === 80) {
       prefs.leaveMaxCap = parsed.leaveMaxCap;
     }
     return prefs;
@@ -289,12 +289,23 @@ export const FinalSettlementPage: React.FC = () => {
     ]
   );
 
-  // Earned Leave Auto-Calculator State (Default adult factory divisor: 18 days under BLA Sec. 117(1); 14 days selectable for adolescent workers, 40 days factory ceiling)
+  // Earned Leave Auto-Calculator State (Establishment + age + date-aware BLA Sec. 117 defaults)
   const [leaveDivisor, setLeaveDivisor] = useState<EarnedLeaveDivisor>(
-    () => initialPrefs.leaveDivisor ?? getDefaultEarnedLeaveDivisor()
+    () =>
+      initialPrefs.leaveDivisor ??
+      getDefaultEarnedLeaveDivisor(
+        leavePolicy.worker_age_category,
+        separationDate,
+        leavePolicy.establishment_type
+      )
   );
   const [leaveMaxCap, setLeaveMaxCap] = useState<EarnedLeaveMaxCap>(
-    () => initialPrefs.leaveMaxCap ?? getDefaultEarnedLeaveCap()
+    () =>
+      initialPrefs.leaveMaxCap ??
+      getDefaultEarnedLeaveCap(
+        leavePolicy.establishment_type,
+        leavePolicy.worker_age_category
+      )
   );
   const [leaveSourceMode, setLeaveSourceMode] = useState<EarnedLeaveSourceMode>('hybrid');
   const [autoSyncLeaveFromTenure, setAutoSyncLeaveFromTenure] = useState<boolean>(true);
@@ -308,8 +319,22 @@ export const FinalSettlementPage: React.FC = () => {
     const initCalc = calculateEarnedLeaveFromAttendance({
       presentDays: appReconciliation.earnedLeave.hybridWorkedDays,
       takenAnnualLeaveDays: appReconciliation.earnedLeave.approvedAnnualLeaveTakenDays,
-      divisor: initialPrefs.leaveDivisor ?? getDefaultEarnedLeaveDivisor(),
-      maxCapDays: initialPrefs.leaveMaxCap ?? getDefaultEarnedLeaveCap(),
+      divisor:
+        initialPrefs.leaveDivisor ??
+        getDefaultEarnedLeaveDivisor(
+          leavePolicy.worker_age_category,
+          separationDate,
+          leavePolicy.establishment_type
+        ),
+      maxCapDays:
+        initialPrefs.leaveMaxCap ??
+        getDefaultEarnedLeaveCap(
+          leavePolicy.establishment_type,
+          leavePolicy.worker_age_category
+        ),
+      establishmentType: leavePolicy.establishment_type,
+      ageCategory: leavePolicy.worker_age_category,
+      referenceDateIso: separationDate,
     });
     return String(initCalc.remainingDays);
   });
@@ -397,6 +422,9 @@ export const FinalSettlementPage: React.FC = () => {
       takenAnnualLeaveDays: Math.max(0, Number(takenAnnualLeaveInput) || 0),
       divisor: leaveDivisor,
       maxCapDays: leaveMaxCap,
+      establishmentType: leavePolicy.establishment_type,
+      ageCategory: leavePolicy.worker_age_category,
+      referenceDateIso: separationDate,
     });
     setEarnedLeaveDaysInput(String(calc.remainingDays));
   }, [
@@ -406,7 +434,10 @@ export const FinalSettlementPage: React.FC = () => {
     autoSyncLeaveFromTenure,
     leaveDivisor,
     leaveMaxCap,
+    leavePolicy.establishment_type,
+    leavePolicy.worker_age_category,
     leaveSourceMode,
+    separationDate,
     takenAnnualLeaveInput,
   ]);
 
@@ -454,8 +485,19 @@ export const FinalSettlementPage: React.FC = () => {
         takenAnnualLeaveDays: Math.max(0, Number(takenAnnualLeaveInput) || 0),
         divisor: leaveDivisor,
         maxCapDays: leaveMaxCap,
+        establishmentType: leavePolicy.establishment_type,
+        ageCategory: leavePolicy.worker_age_category,
+        referenceDateIso: separationDate,
       }),
-    [leaveDivisor, leaveMaxCap, takenAnnualLeaveInput, workedDaysForLeaveInput]
+    [
+      leaveDivisor,
+      leaveMaxCap,
+      leavePolicy.establishment_type,
+      leavePolicy.worker_age_category,
+      separationDate,
+      takenAnnualLeaveInput,
+      workedDaysForLeaveInput,
+    ]
   );
 
   const syncEarnedLeaveFromInputs = (
@@ -469,6 +511,9 @@ export const FinalSettlementPage: React.FC = () => {
       takenAnnualLeaveDays: Math.max(0, Number(nextTaken) || 0),
       divisor: nextDivisor,
       maxCapDays: nextCap,
+      establishmentType: leavePolicy.establishment_type,
+      ageCategory: leavePolicy.worker_age_category,
+      referenceDateIso: separationDate,
     });
     setEarnedLeaveDaysInput(String(calc.remainingDays));
   };
@@ -1738,74 +1783,105 @@ export const FinalSettlementPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Accrual Rate (18 adult default vs 14 adolescent) */}
+              {/* Accrual Rate (18 adult default vs date-aware adolescent 15/14) */}
               <div className="space-y-1.5">
                 <span className="block text-[10.5px] font-bold text-[var(--text-muted)]">
                   {t('settlement.leaveDivisorLabel')}
                 </span>
-                <div className="grid grid-cols-2 gap-2">
-                  {([18, 14] as EarnedLeaveDivisor[]).map((div) => {
-                    const selected = leaveDivisor === div;
-                    return (
-                      <button
-                        key={div}
-                        type="button"
-                        onClick={() => {
-                          setLeaveDivisor(div);
-                          syncEarnedLeaveFromInputs(
-                            workedDaysForLeaveInput,
-                            takenAnnualLeaveInput,
-                            div,
-                            leaveMaxCap
-                          );
-                        }}
-                        aria-pressed={selected}
-                        className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
-                          selected
-                            ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
-                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {t(`settlement.leaveDivisor.${div}`)}
-                      </button>
-                    );
-                  })}
-                </div>
+                {(() => {
+                  const adolescentDivisorForDate = getDefaultEarnedLeaveDivisor(
+                    'adolescent',
+                    separationDate,
+                    'factory'
+                  );
+                  const divisorOptions = Array.from(
+                    new Set<EarnedLeaveDivisor>([18, adolescentDivisorForDate, leaveDivisor])
+                  );
+                  return (
+                    <div
+                      className={`grid gap-2 ${
+                        divisorOptions.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'
+                      }`}
+                    >
+                      {divisorOptions.map((div) => {
+                        const selected = leaveDivisor === div;
+                        return (
+                          <button
+                            key={div}
+                            type="button"
+                            onClick={() => {
+                              setLeaveDivisor(div);
+                              syncEarnedLeaveFromInputs(
+                                workedDaysForLeaveInput,
+                                takenAnnualLeaveInput,
+                                div,
+                                leaveMaxCap
+                              );
+                            }}
+                            aria-pressed={selected}
+                            className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
+                              selected
+                                ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {t(`settlement.leaveDivisor.${div}`)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
-              {/* Max Carry-Forward Limit (40 vs 60 days) */}
+              {/* Max Carry-Forward Limit (40 / 60 / 80 days based on establishment & age category) */}
               <div className="space-y-1.5">
                 <span className="block text-[10.5px] font-bold text-[var(--text-muted)]">
                   {t('settlement.leaveCapLabel')}
                 </span>
-                <div className="grid grid-cols-2 gap-2">
-                  {([40, 60] as EarnedLeaveMaxCap[]).map((cap) => {
-                    const selected = leaveMaxCap === cap;
-                    return (
-                      <button
-                        key={cap}
-                        type="button"
-                        onClick={() => {
-                          setLeaveMaxCap(cap);
-                          syncEarnedLeaveFromInputs(
-                            workedDaysForLeaveInput,
-                            takenAnnualLeaveInput,
-                            leaveDivisor,
-                            cap
-                          );
-                        }}
-                        aria-pressed={selected}
-                        className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
-                          selected
-                            ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
-                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {t(`settlement.leaveCap.${cap}`)}
-                      </button>
-                    );
-                  })}
-                </div>
+                {(() => {
+                  const defaultPolicyCap = getDefaultEarnedLeaveCap(
+                    leavePolicy.establishment_type,
+                    leavePolicy.worker_age_category
+                  );
+                  const capOptions = Array.from(
+                    new Set<EarnedLeaveMaxCap>([40, 60, defaultPolicyCap, leaveMaxCap])
+                  ).sort((a, b) => a - b);
+                  return (
+                    <div
+                      className={`grid gap-2 ${
+                        capOptions.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'
+                      }`}
+                    >
+                      {capOptions.map((cap) => {
+                        const selected = leaveMaxCap === cap;
+                        return (
+                          <button
+                            key={cap}
+                            type="button"
+                            onClick={() => {
+                              setLeaveMaxCap(cap);
+                              syncEarnedLeaveFromInputs(
+                                workedDaysForLeaveInput,
+                                takenAnnualLeaveInput,
+                                leaveDivisor,
+                                cap
+                              );
+                            }}
+                            aria-pressed={selected}
+                            className={`min-h-[46px] h-full flex items-center justify-center rounded-xl border px-3 py-2 text-[11px] font-extrabold leading-snug text-center transition-all active:scale-95 ${
+                              selected
+                                ? 'bg-[#090D0A] text-[#B8FF35] dark:bg-[#B8FF35] dark:text-[#090D0A] border-transparent shadow-xs'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[#75E900]/50 hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {t(`settlement.leaveCap.${cap}`)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">

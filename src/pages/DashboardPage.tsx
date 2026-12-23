@@ -111,8 +111,8 @@ export const DashboardPage: React.FC = () => {
   }, [currentMonth, profile, activeGrade, attendance, overtime, leaves, holidayEvents, leavePolicy.weekly_off_day]);
 
   const presentDays = useMemo(() => {
-    return calculatePresentDaysForMonth(attendance, currentMonth);
-  }, [attendance, currentMonth]);
+    return calculatePresentDaysForMonth(attendance, currentMonth, profile.id);
+  }, [attendance, currentMonth, profile.id]);
 
   const snackRate =
     typeof profile.snack_bill_rate === 'number' &&
@@ -134,8 +134,9 @@ export const DashboardPage: React.FC = () => {
       hourlyOtRate: payroll.hourlyOtRate,
       snackRate,
       nightRate,
+      ownerUserId: profile.id,
     });
-  }, [nightRate, overtime, payroll.hourlyOtRate, snackRate]);
+  }, [nightRate, overtime, payroll.hourlyOtRate, profile.id, snackRate]);
 
   const firstName = useMemo(() => {
     const raw = (profile.full_name || '').trim();

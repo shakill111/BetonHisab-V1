@@ -7,12 +7,15 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
+  belongsToOwner,
   dedupeAttendanceByDate,
   dedupeOvertimeRecords,
   isExtraWageHolidayDutyRecord,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
 } from './fridayDutyEngine';
+
+export { belongsToOwner };
 import {
   ACTIVE_LEAVE_STATUSES,
   countFestivalHolidayDutiesInMonth,
@@ -135,19 +138,6 @@ export function resolveOvertimeEntryPurePay(params: {
     rowAllowances,
     combinedPay: roundCurrency(pureOtPay + rowAllowances),
   };
-}
-
-/**
- * Strict record ownership check shared across payroll, leave, payslip, and settlement engines.
- * When `expectedUserId` is non-empty, excludes BOTH foreign AND missing `user_id` records.
- * When `expectedUserId` is empty/undefined (unscoped standalone pure-function call), allows rows.
- */
-export function belongsToOwner(
-  recordUserId: string | null | undefined,
-  expectedUserId?: string | null
-): boolean {
-  if (!expectedUserId) return true;
-  return recordUserId === expectedUserId;
 }
 
 /**
@@ -383,9 +373,12 @@ export function calculateDailyTotalEarned(params: {
 
 export function countCompletedHolidayAdjustments(
   attendance: AttendanceRecord[],
-  monthYear?: string
+  monthYear?: string,
+  ownerUserId?: string | null
 ): number {
-  const uniqueAtt = dedupeAttendanceByDate(attendance);
+  const uniqueAtt = dedupeAttendanceByDate(attendance, {
+    ownerUserId: ownerUserId || undefined,
+  });
   return uniqueAtt.filter(
     (a) => a.is_holiday_adjustment && (!monthYear || a.date.startsWith(monthYear))
   ).length;
@@ -433,6 +426,43 @@ export function calculateDailyOtAmount(params: {
 
 export type SalaryBaseMode = 'grade_gross' | 'profile_then_grade';
 export type AttendanceBonusMode = 'zero_absence_only' | 'zero_absence_and_min_present';
+
+export const DEFAULT_DAILY_WAGE_DIVISOR = 30;
+export const DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS = 16;
+export const DEFAULT_ATTENDANCE_BONUS_MIN_PRESENT_DAYS = 26;
+export const DEFAULT_ATTENDANCE_BONUS_FALLBACK_BDT = 0;
+
+/**
+ * Explicit named presets documenting the ONLY intentional context differences between
+ * the live month-to-date Dashboard/History estimate and the finalized Monthly PaySlip view.
+ * Shared invariants across BOTH presets:
+ * - dailyWageDivisor: 30
+ * - maxPayableDailyOtHours: 16 (recordedOtHours stays uncapped)
+ * - attendanceBonusFallback: 0 (no unexplained hardcoded bonus if unset on profile)
+ * - attendanceBonusMinPresentDays: 26
+ */
+export const MONTHLY_PAYROLL_MODES = {
+  /** Dashboard / History live month-to-date projection: reflects immediate absence deduction and projected bonus while 0 absences. */
+  live_dashboard_estimate: {
+    salaryBaseMode: 'grade_gross' as SalaryBaseMode,
+    attendanceBonusMode: 'zero_absence_only' as AttendanceBonusMode,
+    attendanceBonusMinPresentDays: DEFAULT_ATTENDANCE_BONUS_MIN_PRESENT_DAYS,
+    attendanceBonusFallback: DEFAULT_ATTENDANCE_BONUS_FALLBACK_BDT,
+    deductAbsence: true,
+    dailyWageDivisor: DEFAULT_DAILY_WAGE_DIVISOR,
+    maxPayableDailyOtHours: DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
+  },
+  /** Monthly PaySlip / Yearly Report settlement view: honors profile.base_salary (fallback grade gross), requires 26 present days + 0 absences for bonus, manual target bonus input. */
+  monthly_payslip_settlement: {
+    salaryBaseMode: 'profile_then_grade' as SalaryBaseMode,
+    attendanceBonusMode: 'zero_absence_and_min_present' as AttendanceBonusMode,
+    attendanceBonusMinPresentDays: DEFAULT_ATTENDANCE_BONUS_MIN_PRESENT_DAYS,
+    attendanceBonusFallback: DEFAULT_ATTENDANCE_BONUS_FALLBACK_BDT,
+    deductAbsence: false,
+    dailyWageDivisor: DEFAULT_DAILY_WAGE_DIVISOR,
+    maxPayableDailyOtHours: DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
+  },
+} as const;
 
 export interface MonthlyPayrollCoreParams {
   monthYear: string;
@@ -674,7 +704,8 @@ export function computeMonthlyPayrollCore(
     monthAttendance,
     holidayEvents,
     monthYear,
-    monthOvertime
+    monthOvertime,
+    ownerUserId
   );
 
   // Legacy unadjusted holiday/Friday duty adds 1 day of statutory wage (Basic + DA) per duty day
@@ -813,6 +844,7 @@ export function calculateMonthlyPayroll(params: {
   dailyWageDivisor?: number;
   maxPayableDailyOtHours?: number | null;
 }): MonthlyPayrollSummary {
+  const preset = MONTHLY_PAYROLL_MODES.live_dashboard_estimate;
   const core = computeMonthlyPayrollCore({
     monthYear: params.monthYear,
     userId: params.profile.id,
@@ -823,14 +855,17 @@ export function calculateMonthlyPayroll(params: {
     leaves: params.leaves,
     holidayEvents: params.holidayEvents,
     weeklyOffDay: params.weeklyOffDay,
-    salaryBaseMode: params.salaryBaseMode ?? 'grade_gross',
-    attendanceBonusMode: params.attendanceBonusMode ?? 'zero_absence_only',
-    attendanceBonusMinPresentDays: params.attendanceBonusMinPresentDays ?? 26,
-    attendanceBonusFallback: 0,
-    deductAbsence: params.deductAbsence ?? true,
-    dailyWageDivisor: params.dailyWageDivisor ?? 30,
+    salaryBaseMode: params.salaryBaseMode ?? preset.salaryBaseMode,
+    attendanceBonusMode: params.attendanceBonusMode ?? preset.attendanceBonusMode,
+    attendanceBonusMinPresentDays:
+      params.attendanceBonusMinPresentDays ?? preset.attendanceBonusMinPresentDays,
+    attendanceBonusFallback: preset.attendanceBonusFallback,
+    deductAbsence: params.deductAbsence ?? preset.deductAbsence,
+    dailyWageDivisor: params.dailyWageDivisor ?? preset.dailyWageDivisor,
     maxPayableDailyOtHours:
-      params.maxPayableDailyOtHours === undefined ? 16 : params.maxPayableDailyOtHours,
+      params.maxPayableDailyOtHours === undefined
+        ? preset.maxPayableDailyOtHours
+        : params.maxPayableDailyOtHours,
     includeFestivalBonus: params.includeFestivalBonus ?? false,
   });
 
@@ -878,8 +913,12 @@ export function calculateMonthlyPayroll(params: {
   };
 }
 
-export function calculateLifetimeOtHours(overtime: OvertimeRecord[]): number {
-  const total = overtime.reduce((sum, entry) => sum + Math.max(0, Number(entry.hours) || 0), 0);
+export function calculateLifetimeOtHours(
+  overtime: OvertimeRecord[],
+  ownerUserId?: string | null
+): number {
+  const deduped = dedupeOvertimeRecords(overtime, { ownerUserId });
+  const total = deduped.reduce((sum, entry) => sum + Math.max(0, Number(entry.hours) || 0), 0);
   return roundCurrency(total);
 }
 
@@ -901,6 +940,7 @@ export function calculateLifetimeOtSummary(params: {
   hourlyOtRate: number;
   snackRate?: number;
   nightRate?: number;
+  ownerUserId?: string | null;
 }): LifetimeOtSummary {
   const safeRate = Math.max(0, Number.isFinite(params.hourlyOtRate) ? params.hourlyOtRate : 0);
   const safeSnackRate =
@@ -912,12 +952,14 @@ export function calculateLifetimeOtSummary(params: {
       ? params.nightRate
       : DEFAULT_NIGHT_BILL_BDT;
 
+  const dedupedOt = dedupeOvertimeRecords(params.overtime, { ownerUserId: params.ownerUserId });
+
   let totalHours = 0;
   let otPayOnly = 0;
   let snackCount = 0;
   let nightCount = 0;
 
-  for (const entry of params.overtime) {
+  for (const entry of dedupedOt) {
     const hrs = Math.max(0, Number(entry.hours) || 0);
     totalHours += hrs;
     if (entry.snack_bill) snackCount += 1;
@@ -945,9 +987,14 @@ export function calculateLifetimeOtSummary(params: {
   };
 }
 
-export function calculatePresentDaysForMonth(attendance: AttendanceRecord[], monthYear: string): number {
+export function calculatePresentDaysForMonth(
+  attendance: AttendanceRecord[],
+  monthYear: string,
+  ownerUserId?: string | null
+): number {
   const uniqueMonthAtt = dedupeAttendanceByDate(
-    attendance.filter((a) => a.date.startsWith(monthYear))
+    attendance.filter((a) => a.date.startsWith(monthYear)),
+    { ownerUserId: ownerUserId || undefined }
   );
   return uniqueMonthAtt.filter(
     (a) => a.status === 'present' || a.status === 'friday_duty' || a.status === 'holiday_duty'

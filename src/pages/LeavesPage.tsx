@@ -43,7 +43,7 @@ import {
   getTodayIsoDate,
   toBengaliDigits,
 } from '../utils/dateHelpers';
-import { buildAlternativeHolidayLinks } from '../utils/fridayDutyEngine';
+import { belongsToOwner, buildAlternativeHolidayLinks } from '../utils/fridayDutyEngine';
 import {
   calculateAuthoritativeEarnedLeave,
   computeAllLeaveBalances,
@@ -159,6 +159,7 @@ function getStatusFilterButtonClass(
 export const LeavesPage: React.FC = () => {
   const { t } = useTranslation();
   const {
+    user,
     language,
     profile,
     attendance,
@@ -274,19 +275,22 @@ export const LeavesPage: React.FC = () => {
     leavePolicy.allow_intentional_overlap
   );
 
+  const ownerUserId = user?.id ?? profile.id;
+
+  const asOfDateForYear = useMemo(
+    () => (selectedYear === currentYear ? todayIso : `${selectedYear}-12-31`),
+    [currentYear, selectedYear, todayIso]
+  );
+
   const effectiveRules = useMemo(
     () =>
       resolveEffectiveLeaveRules({
         year: selectedYear,
         policy: leavePolicy,
         customRules: leaveRules,
+        referenceDateIso: asOfDateForYear,
       }),
-    [selectedYear, leavePolicy, leaveRules]
-  );
-
-  const asOfDateForYear = useMemo(
-    () => (selectedYear === currentYear ? todayIso : `${selectedYear}-12-31`),
-    [currentYear, selectedYear, todayIso]
+    [selectedYear, leavePolicy, leaveRules, asOfDateForYear]
   );
 
   const balances = useMemo(
@@ -302,6 +306,7 @@ export const LeavesPage: React.FC = () => {
         policy: leavePolicy,
         joinDate: profile.join_date,
         asOfDate: asOfDateForYear,
+        ownerUserId,
       }),
     [
       effectiveRules,
@@ -314,6 +319,7 @@ export const LeavesPage: React.FC = () => {
       leavePolicy,
       profile.join_date,
       asOfDateForYear,
+      ownerUserId,
     ]
   );
 
@@ -327,8 +333,18 @@ export const LeavesPage: React.FC = () => {
         joinDate: profile.join_date,
         asOfDate: asOfDateForYear,
         weeklyOffDay: leavePolicy.weekly_off_day,
+        ownerUserId,
       }),
-    [attendance, overtime, leaves, holidayEvents, profile.join_date, asOfDateForYear, leavePolicy.weekly_off_day]
+    [
+      attendance,
+      overtime,
+      leaves,
+      holidayEvents,
+      profile.join_date,
+      asOfDateForYear,
+      leavePolicy.weekly_off_day,
+      ownerUserId,
+    ]
   );
 
   const annualRule = useMemo(
@@ -343,7 +359,10 @@ export const LeavesPage: React.FC = () => {
 
   const authoritativeEl = useMemo(() => {
     const annualAdjs = leaveAdjustments.filter(
-      (a) => a.leave_year === selectedYear && a.leave_type === 'annual'
+      (a) =>
+        belongsToOwner(a.user_id, ownerUserId) &&
+        a.leave_year === selectedYear &&
+        a.leave_type === 'annual'
     );
     return calculateAuthoritativeEarnedLeave({
       joinDate: profile.join_date,
@@ -370,6 +389,7 @@ export const LeavesPage: React.FC = () => {
     });
   }, [
     leaveAdjustments,
+    ownerUserId,
     selectedYear,
     profile.join_date,
     asOfDateForYear,
@@ -1435,7 +1455,15 @@ export const LeavesPage: React.FC = () => {
                   onChange={(val) => {
                     const est = val as EstablishmentType;
                     setPolicyEst(est);
-                    setPolicyDivisor(String(getDefaultAccrualDivisorForEstablishment(est, policyAgeCategory)));
+                    setPolicyDivisor(
+                      String(
+                        getDefaultAccrualDivisorForEstablishment(
+                          est,
+                          policyAgeCategory,
+                          asOfDateForYear
+                        )
+                      )
+                    );
                     setPolicyCap(String(getDefaultEarnedLeaveCapForEstablishment(est, policyAgeCategory)));
                     setPolicyDivisorIsCustom(false);
                     setPolicyCapIsCustom(false);
@@ -1460,7 +1488,13 @@ export const LeavesPage: React.FC = () => {
                       val === 'adolescent' ? 'adolescent' : 'adult';
                     setPolicyAgeCategory(nextAge);
                     setPolicyDivisor(
-                      String(getDefaultAccrualDivisorForEstablishment(policyEst, nextAge))
+                      String(
+                        getDefaultAccrualDivisorForEstablishment(
+                          policyEst,
+                          nextAge,
+                          asOfDateForYear
+                        )
+                      )
                     );
                     setPolicyCap(
                       String(getDefaultEarnedLeaveCapForEstablishment(policyEst, nextAge))

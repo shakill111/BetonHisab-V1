@@ -319,6 +319,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
       year: currentYear,
       policy: leavePolicy,
       customRules: leaveRules,
+      referenceDateIso: today,
     });
 
     const snapshots = computeAllLeaveBalances({
@@ -332,6 +333,7 @@ export const LeaveSummaryHeroCard: React.FC<LeaveSummaryHeroCardProps> = ({
       policy: leavePolicy,
       joinDate: profile.join_date,
       asOfDate: today,
+      ownerUserId: profile.id,
     });
 
     return [...effectiveRules]

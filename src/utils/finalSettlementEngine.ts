@@ -1,5 +1,6 @@
 import type {
   AttendanceRecord,
+  EstablishmentType,
   HolidayEvent,
   LanguagePref,
   LeaveRequest,
@@ -33,20 +34,24 @@ import {
 import {
   dedupeAttendanceByDate,
   dedupeOvertimeRecords,
+  groupOvertimeByDate,
   isExtraWageHolidayDutyRecord,
-  isOvertimeOnlyDutyRecord,
+  isOvertimeOnlyDutyForDate,
 } from './fridayDutyEngine';
 import {
   ACTIVE_LEAVE_STATUSES,
   DEFAULT_WEEKLY_OFF_DAY,
+  getDefaultAccrualDivisorForEstablishment,
+  getDefaultEarnedLeaveCapForEstablishment,
   isConfiguredWeeklyOffDate,
+  isStatutoryEarnedLeaveCapDefined,
 } from './leaveHolidayEngine';
 import { maskCardValue, type HiddenSettlementFields } from './settlementCardExport';
 
 export type SeparationReason = 'resignation' | 'retrenchment' | 'termination' | 'retirement';
 export type GratuityPolicy = 'statutory' | 'gratuity_auto' | 'gratuity_30' | 'gratuity_45';
-export type EarnedLeaveDivisor = 18 | 14;
-export type EarnedLeaveMaxCap = 40 | 60;
+export type EarnedLeaveDivisor = 18 | 15 | 14;
+export type EarnedLeaveMaxCap = 40 | 60 | 80;
 export type WorkerCategory =
   | 'permanent_monthly'
   | 'permanent_other'
@@ -65,43 +70,67 @@ export function isTemporaryWorkerCategory(category: WorkerCategory): boolean {
 }
 
 export const FACTORY_EARNED_LEAVE_CAP_DAYS = 40; // BLA Sec. 117(5)(a) factory adult worker ceiling
-export const EXTENDED_EARNED_LEAVE_CAP_DAYS = 60; // BLA Sec. 117(5)(b) / commercial / refused-leave cap
-export const MAX_EARNED_LEAVE_ACCUMULATION_DAYS = EXTENDED_EARNED_LEAVE_CAP_DAYS; // backward-compatible alias
+export const EXTENDED_EARNED_LEAVE_CAP_DAYS = 60; // BLA Sec. 117(5)(b) tea / shop / commercial adult ceiling
+/** @deprecated Kept for backward compatibility only; NEVER used as an adult factory default fallback. */
+export const MAX_EARNED_LEAVE_ACCUMULATION_DAYS = EXTENDED_EARNED_LEAVE_CAP_DAYS;
 
 export function getDefaultEarnedLeaveDivisor(
-  ageCategory: WorkerAgeCategory = 'adult'
+  ageCategory: WorkerAgeCategory = 'adult',
+  referenceDateIso?: string,
+  establishmentType: EstablishmentType = 'factory'
 ): EarnedLeaveDivisor {
-  return ageCategory === 'adolescent' ? 14 : 18; // BLA Sec. 117(1): adult factory 1:18; Sec. 117(2): adolescent 1:14 (editable)
+  const raw = getDefaultAccrualDivisorForEstablishment(
+    establishmentType,
+    ageCategory,
+    referenceDateIso
+  );
+  if (raw === 14 || raw === 15 || raw === 18) return raw;
+  return 18;
 }
 
-export function getDefaultEarnedLeaveCap(): EarnedLeaveMaxCap {
-  return FACTORY_EARNED_LEAVE_CAP_DAYS; // Sec. 117(5)(a) factory statutory ceiling
+export function getDefaultEarnedLeaveCap(
+  establishmentType: EstablishmentType = 'factory',
+  ageCategory: WorkerAgeCategory = 'adult'
+): EarnedLeaveMaxCap {
+  const cap = getDefaultEarnedLeaveCapForEstablishment(establishmentType, ageCategory);
+  if (cap === 80) return 80;
+  if (cap === 60) return 60;
+  return FACTORY_EARNED_LEAVE_CAP_DAYS;
 }
 
 export interface EarnedLeaveCalcParams {
   presentDays: number;
   takenAnnualLeaveDays?: number;
-  divisor?: EarnedLeaveDivisor;
+  divisor?: number;
   maxCapDays?: number;
+  establishmentType?: EstablishmentType;
+  ageCategory?: WorkerAgeCategory;
+  referenceDateIso?: string;
+  refusedLeaveDays?: number;
 }
 
 export interface EarnedLeaveCalcResult {
   presentDays: number;
-  divisor: EarnedLeaveDivisor;
+  divisor: number;
   grossEarnedDays: number;
   takenDays: number;
   uncappedRemainingDays: number;
   remainingDays: number;
   cappedAtLimit: boolean;
   maxCapDays: number;
+  statutoryCapDefined: boolean;
+  refusedLeaveProtectedDays: number;
+  effectiveCapWithRefused: number;
 }
 
 /**
  * Calculates Earned (Annual) Leave days from present workdays under Bangladesh Labour Act Sec. 117:
  * - Adult factory / commercial / shop / road transport rule (Sec. 117(1)): 1 day per 18 days worked (DEFAULT)
- * - Adolescent worker rule (Sec. 117(2)): 1 day per 14 days worked (explicitly selectable)
- * - Ordinary accumulation cap under Sec. 117(5): 40 days (Factory/Road Transport) or 60 days (Commercial/Shop/Tea)
- * - Formally refused leave under Sec. 117(7) is preserved beyond the ordinary cap via manual override up to 120d.
+ * - Adolescent factory worker rule (Sec. 117(2)): 1:15 before 2026-04-10, 1:14 on/after 2026-04-10
+ * - Ordinary accumulation cap under Sec. 117(5)/(6) resolved from establishmentType + ageCategory
+ *   (adult factory/road transport = 40; tea/shop/commercial = 60; adolescent factory/tea = 60; shop/commercial = 80).
+ *   NEVER falls back to a generic 60-day cap for adult factory workers.
+ * - Formally refused leave under Sec. 117(7) is preserved separately beyond the ordinary cap.
  */
 export function calculateEarnedLeaveFromAttendance(
   params: EarnedLeaveCalcParams
@@ -114,13 +143,38 @@ export function calculateEarnedLeaveFromAttendance(
     0,
     Number.isFinite(params.takenAnnualLeaveDays ?? 0) ? (params.takenAnnualLeaveDays ?? 0) : 0
   );
-  const divisor: EarnedLeaveDivisor = params.divisor === 14 ? 14 : 18;
-  const maxCapDays = Math.max(1, params.maxCapDays ?? MAX_EARNED_LEAVE_ACCUMULATION_DAYS);
+  const safeRefused = Math.max(
+    0,
+    Number.isFinite(params.refusedLeaveDays ?? 0) ? (params.refusedLeaveDays ?? 0) : 0
+  );
+  const est: EstablishmentType = params.establishmentType ?? 'factory';
+  const ageCategory: WorkerAgeCategory = params.ageCategory ?? 'adult';
+
+  const divisor =
+    typeof params.divisor === 'number' && Number.isFinite(params.divisor) && params.divisor > 0
+      ? Math.floor(params.divisor)
+      : getDefaultAccrualDivisorForEstablishment(est, ageCategory, params.referenceDateIso);
+
+  const statutoryCapDefined = isStatutoryEarnedLeaveCapDefined(est);
+  const defaultCap = getDefaultEarnedLeaveCapForEstablishment(est, ageCategory);
+  const maxCapDays =
+    typeof params.maxCapDays === 'number' &&
+    Number.isFinite(params.maxCapDays) &&
+    params.maxCapDays > 0
+      ? params.maxCapDays
+      : defaultCap;
 
   const grossEarnedDays = Math.floor(safePresent / divisor);
-  const uncappedRemainingDays = Math.max(0, roundCurrency(grossEarnedDays - safeTaken));
-  const cappedAtLimit = uncappedRemainingDays > maxCapDays;
-  const remainingDays = Math.min(maxCapDays, uncappedRemainingDays);
+  const ordinaryRaw = roundCurrency(grossEarnedDays - safeTaken);
+  const ordinaryPositive = Math.max(0, ordinaryRaw);
+  const uncappedRemainingDays = Math.max(0, roundCurrency(ordinaryRaw + safeRefused));
+  const cappedAtLimit = ordinaryRaw >= 0 && ordinaryPositive > maxCapDays;
+  const cappedOrdinary = Math.min(maxCapDays, ordinaryPositive);
+  const remainingDays =
+    ordinaryRaw >= 0
+      ? roundCurrency(cappedOrdinary + safeRefused)
+      : Math.max(0, roundCurrency(ordinaryRaw + safeRefused));
+  const effectiveCapWithRefused = roundCurrency(maxCapDays + safeRefused);
 
   return {
     presentDays: safePresent,
@@ -131,6 +185,9 @@ export function calculateEarnedLeaveFromAttendance(
     remainingDays,
     cappedAtLimit,
     maxCapDays,
+    statutoryCapDefined,
+    refusedLeaveProtectedDays: safeRefused,
+    effectiveCapWithRefused,
   };
 }
 
@@ -672,16 +729,13 @@ export function reconcileAppDataForSettlement(params: {
   }
 
   // 1. Lifetime stats strictly inside tenure [joinDate .. separationDate]
-  const otByDateAll = new Map<string, OvertimeRecord>();
-  for (const o of userOt) {
-    if (o.date) otByDateAll.set(o.date, o);
-  }
+  const otEntriesByDateAll = groupOvertimeByDate(userOt, { ownerUserId });
   const workingDateSet = new Set<string>();
   for (const a of userAtt) {
     if (
       a.status !== 'absent' &&
       !a.is_holiday_adjustment &&
-      !isOvertimeOnlyDutyRecord(otByDateAll.get(a.date), a)
+      !isOvertimeOnlyDutyForDate(otEntriesByDateAll.get(a.date), a)
     ) {
       workingDateSet.add(a.date);
     }
@@ -807,15 +861,12 @@ export function reconcileAppDataForSettlement(params: {
     }
 
     const absentDays = mAtt.filter((a) => a.status === 'absent').length;
-    const otByDateMonth = new Map<string, OvertimeRecord>();
-    for (const o of mOt) {
-      if (o.date) otByDateMonth.set(o.date, o);
-    }
+    const otEntriesByDateMonth = groupOvertimeByDate(mOt, { ownerUserId });
     const loggedWorkingDays = mAtt.filter(
       (a) =>
         a.status !== 'absent' &&
         !a.is_holiday_adjustment &&
-        !isOvertimeOnlyDutyRecord(otByDateMonth.get(a.date), a)
+        !isOvertimeOnlyDutyForDate(otEntriesByDateMonth.get(a.date), a)
     ).length;
 
     let paidApprovedLeaveDays = 0;
