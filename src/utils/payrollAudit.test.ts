@@ -2651,5 +2651,269 @@ test('Phase 3 Closure D-08/D-09/D-10: Unpaid leave net reconciliation, locked sl
   assert.equal(rec.earnedLeave.segmentedAccrual?.postAmendmentDivisor, 14);
 });
 
+test('Phase 3 Final D-04/D-11: Tri-state custom flags (true/false/null/undefined) preserved without inventing statutory caps', () => {
+  // 1. TRUE stays TRUE and preserves custom values
+  const explicitCustom = normalizeLoadedLeavePolicy(
+    {
+      establishment_type: 'factory',
+      worker_age_category: 'adolescent',
+      earned_leave_divisor: 20,
+      earned_leave_max_cap: 55,
+      earned_leave_divisor_is_custom: true,
+      earned_leave_max_cap_is_custom: true,
+    },
+    '2026-06-01'
+  );
+  assert.equal(explicitCustom.worker_age_category, 'adolescent');
+  assert.equal(explicitCustom.earned_leave_divisor_is_custom, true);
+  assert.equal(explicitCustom.earned_leave_max_cap_is_custom, true);
+  assert.equal(explicitCustom.earned_leave_divisor, 20);
+  assert.equal(explicitCustom.earned_leave_max_cap, 55);
+
+  // 2. NULL stays NULL (never coerced to FALSE) and preserves stored legacy values
+  const legacyNull = normalizeLoadedLeavePolicy(
+    {
+      establishment_type: 'factory',
+      worker_age_category: 'adult',
+      earned_leave_divisor: 14,
+      earned_leave_max_cap: 50,
+      earned_leave_divisor_is_custom: null,
+      earned_leave_max_cap_is_custom: null,
+    },
+    '2026-06-01'
+  );
+  assert.equal(legacyNull.earned_leave_divisor_is_custom, null);
+  assert.equal(legacyNull.earned_leave_max_cap_is_custom, null);
+  assert.equal(legacyNull.earned_leave_divisor, 14);
+  assert.equal(legacyNull.earned_leave_max_cap, 50);
+  assert.equal(hasLegacyAdultFactoryElDivisorMismatch(legacyNull), true);
+
+  // 3. UNDEFINED stays UNDEFINED (never coerced to FALSE)
+  const legacyUndef = normalizeLoadedLeavePolicy(
+    {
+      establishment_type: 'factory',
+      worker_age_category: 'adult',
+      earned_leave_divisor: 20,
+      earned_leave_max_cap: 48,
+      earned_leave_divisor_is_custom: undefined,
+      earned_leave_max_cap_is_custom: undefined,
+    },
+    '2026-06-01'
+  );
+  assert.equal(legacyUndef.earned_leave_divisor_is_custom, undefined);
+  assert.equal(legacyUndef.earned_leave_max_cap_is_custom, undefined);
+  assert.equal(legacyUndef.earned_leave_divisor, 20);
+  assert.equal(legacyUndef.earned_leave_max_cap, 48);
+
+  // 4. FALSE with undefined statutory cap (newspaper / custom / adolescent road_transport)
+  //    MUST NOT overwrite stored cap with an invented 40-day fallback
+  for (const [est, age, storedCap] of [
+    ['newspaper', 'adult', 75],
+    ['custom', 'adult', 90],
+    ['road_transport', 'adolescent', 65],
+  ] as const) {
+    const normalized = normalizeLoadedLeavePolicy(
+      {
+        establishment_type: est,
+        worker_age_category: age,
+        earned_leave_divisor_is_custom: false,
+        earned_leave_max_cap_is_custom: false,
+        earned_leave_max_cap: storedCap,
+      },
+      '2026-06-01'
+    );
+    assert.equal(normalized.earned_leave_max_cap, storedCap);
+    const rules = resolveEffectiveLeaveRules({
+      year: 2026,
+      policy: normalized,
+      customRules: [],
+      referenceDateIso: '2026-06-01',
+    });
+    const annual = rules.find((r) => r.leave_type === 'annual');
+    assert.equal(annual?.max_accumulation, 0); // 0 = uncapped/no statutory cap
+  }
+
+  // 5. computeAllLeaveBalances preserves legacy NULL divisor (20) across the 2026-04-10 boundary
+  const owner = 'user-legacy-null';
+  const dates: string[] = [];
+  for (let i = 1; i <= 20; i++) {
+    dates.push(`2026-04-${String(i).padStart(2, '0')}`);
+  }
+  const att: AttendanceRecord[] = dates
+    .filter((d) => new Date(`${d}T00:00:00Z`).getUTCDay() !== 5) // exclude Fridays
+    .slice(0, 20)
+    .map((d, idx) => ({
+      id: `leg-${idx}`,
+      user_id: owner,
+      date: d,
+      status: 'present',
+      is_holiday_adjustment: false,
+      note: '',
+    }));
+  // Add enough May dates to reach exactly 20 eligible workdays
+  let day = 2;
+  while (att.length < 20) {
+    const d = `2026-05-${String(day).padStart(2, '0')}`;
+    if (new Date(`${d}T00:00:00Z`).getUTCDay() !== 5) {
+      att.push({
+        id: `leg-may-${day}`,
+        user_id: owner,
+        date: d,
+        status: 'present',
+        is_holiday_adjustment: false,
+        note: '',
+      });
+    }
+    day += 1;
+  }
+  const policyNullDiv: LeavePolicySettings = {
+    ...BASE_POLICY,
+    establishment_type: 'factory',
+    worker_age_category: 'adolescent',
+    earned_leave_divisor: 20,
+    earned_leave_divisor_is_custom: null,
+    earned_leave_max_cap: 50,
+    earned_leave_max_cap_is_custom: null,
+  };
+  const legacyRules = resolveEffectiveLeaveRules({
+    year: 2026,
+    policy: policyNullDiv,
+    customRules: [],
+    referenceDateIso: '2026-05-31',
+  });
+  const legacyBalances = computeAllLeaveBalances({
+    rules: legacyRules,
+    year: 2026,
+    leaves: [],
+    adjustments: [],
+    attendance: att,
+    overtime: [],
+    holidayEvents: [],
+    policy: policyNullDiv,
+    joinDate: '2024-01-01',
+    asOfDate: '2026-05-31',
+    ownerUserId: owner,
+  });
+  const annualSnap = legacyBalances.find((b) => b.leave_type === 'annual');
+  // 20 worked days / legacy divisor 20 = 1 (if overwritten with 15/14 it would be higher/different when testing 20 vs 10)
+  assert.equal(annualSnap?.accrued_leave, 1);
+  // With divisor = 25, 20/25 = 0 (proves legacy NULL divisor is NOT overwritten by statutory 1:15/1:14!)
+  const policyNull25: LeavePolicySettings = {
+    ...policyNullDiv,
+    earned_leave_divisor: 25,
+  };
+  const bal25 = computeAllLeaveBalances({
+    rules: resolveEffectiveLeaveRules({
+      year: 2026,
+      policy: policyNull25,
+      customRules: [],
+      referenceDateIso: '2026-05-31',
+    }),
+    year: 2026,
+    leaves: [],
+    adjustments: [],
+    attendance: att,
+    overtime: [],
+    holidayEvents: [],
+    policy: policyNull25,
+    joinDate: '2024-01-01',
+    asOfDate: '2026-05-31',
+    ownerUserId: owner,
+  });
+  assert.equal(bal25.find((b) => b.leave_type === 'annual')?.accrued_leave, 0);
+});
+
+test('Phase 3 Final D-04/D-12: AppContext persists all 3 D-04 fields with tri-state null & LeavesPage passes ageCategory', async () => {
+  const fs = await import('node:fs');
+  const appCtx = fs.readFileSync('src/context/AppContext.tsx', 'utf8');
+  const upsertStart = appCtx.indexOf("from('leave_policy_settings').upsert(");
+  assert.ok(upsertStart > 0, 'leave_policy_settings upsert must exist');
+  const upsertSlice = appCtx.slice(upsertStart, upsertStart + 900);
+  assert.match(upsertSlice, /worker_age_category\s*:/);
+  assert.match(upsertSlice, /earned_leave_divisor_is_custom\s*:/);
+  assert.match(upsertSlice, /earned_leave_max_cap_is_custom\s*:/);
+  assert.match(appCtx, /v === true \? true : v === false \? false : null/);
+
+  const leavesPage = fs.readFileSync('src/pages/LeavesPage.tsx', 'utf8');
+  assert.match(leavesPage, /isStatutoryEarnedLeaveCapDefined\(policyEst,\s*policyAgeCategory\)/);
+  assert.match(leavesPage, /setPolicyAgeCategory\(\s*leavePolicy\.worker_age_category === 'adolescent'/);
+});
+
+test('Phase 3 Final Parity: Dashboard payroll & Salary engine match exactly on identical live mode inputs', () => {
+  const owner = 'user-final-parity';
+  const profile: WorkerProfile = {
+    ...BASE_PROFILE,
+    id: owner,
+    join_date: '2023-01-01',
+    attendance_bonus: 1000,
+    target_bonus: 400,
+    snack_bill_rate: 40,
+    night_bill_rate: 120,
+  };
+  const attendance: AttendanceRecord[] = [
+    { id: 'fp-1', user_id: owner, date: '2026-05-02', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'fp-2', user_id: owner, date: '2026-05-03', status: 'present', is_holiday_adjustment: false, note: '' },
+    { id: 'fp-3', user_id: owner, date: '2026-05-08', status: 'present', duty_type: 'general_duty', is_holiday_adjustment: false, note: '' },
+    { id: 'fp-4', user_id: owner, date: '2026-05-09', status: 'absent', is_holiday_adjustment: false, note: '' },
+    { id: 'fp-5', user_id: owner, date: '2026-05-10', status: 'holiday_duty', is_holiday_adjustment: false, note: '' },
+  ];
+  const overtime: OvertimeRecord[] = [
+    { id: 'fo-1', user_id: owner, date: '2026-05-02', hours: 10, snack_bill: true, night_bill: false, calculated_amount: 0 },
+    { id: 'fo-2', user_id: owner, date: '2026-05-02', hours: 10, snack_bill: false, night_bill: true, calculated_amount: 0 },
+    { id: 'fo-3', user_id: owner, date: '2026-05-15', hours: 4, snack_bill: true, night_bill: false, calculated_amount: 0 },
+  ];
+  const leaves: LeaveRequest[] = [
+    { id: 'fl-1', user_id: owner, leave_type: 'unpaid', start_date: '2026-05-12', end_date: '2026-05-13', status: 'approved', reason: 'LWP' },
+    { id: 'fl-2', user_id: owner, leave_type: 'casual', start_date: '2026-05-14', end_date: '2026-05-14', status: 'approved', reason: 'CL' },
+  ];
+
+  // Compare under identical live_dashboard_estimate settings
+  const livePreset = MONTHLY_PAYROLL_MODES.live_dashboard_estimate;
+  const dash = calculateMonthlyPayroll({
+    userId: owner,
+    monthYear: '2026-05',
+    profile,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+    leaves,
+    weeklyOffDay: 5,
+    salaryBaseMode: livePreset.salaryBaseMode,
+    attendanceBonusMode: livePreset.attendanceBonusMode,
+    deductAbsence: livePreset.deductAbsence,
+    maxPayableDailyOtHours: livePreset.maxPayableDailyOtHours,
+  });
+  const core = computeMonthlyPayrollCore({
+    userId: owner,
+    monthYear: '2026-05',
+    profile,
+    grade: GRADE_2_2026,
+    attendance,
+    overtime,
+    leaves,
+    weeklyOffDay: 5,
+    salaryBaseMode: livePreset.salaryBaseMode,
+    attendanceBonusMode: livePreset.attendanceBonusMode,
+    attendanceBonusMinPresentDays: livePreset.attendanceBonusMinPresentDays,
+    attendanceBonusFallback: livePreset.attendanceBonusFallback,
+    deductAbsence: livePreset.deductAbsence,
+    dailyWageDivisor: livePreset.dailyWageDivisor,
+    maxPayableDailyOtHours: livePreset.maxPayableDailyOtHours,
+  });
+  assert.equal(dash.recordedOtHours, 24);
+  assert.equal(dash.payableOtHours, 20); // 16 capped on 2026-05-02 + 4 on 2026-05-15
+  assert.equal(dash.payableOtHours, core.payableOtHours);
+  assert.equal(dash.otAmount, core.otPayOnly);
+  assert.equal(dash.unpaidLeaveDays, 2);
+  assert.equal(dash.paidLeaveDays, 1);
+  assert.equal(dash.unpaidLeaveDeduction, core.unpaidLeaveDeduction);
+  assert.equal(dash.absenceDeduction, core.absenceDeduction);
+  assert.equal(dash.holidayDutyBonus, core.holidayDutyBonus);
+  assert.equal(dash.netSalary, core.netPay);
+  assert.equal(dash.snackBillCount, 2);
+  assert.equal(dash.nightBillCount, 1);
+});
+
+
 
 

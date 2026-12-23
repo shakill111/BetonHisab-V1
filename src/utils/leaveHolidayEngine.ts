@@ -475,12 +475,15 @@ export function normalizeLoadedLeavePolicy(
   const defaults = createDefaultLeavePolicySettings();
   if (!raw) return defaults;
 
+  const normalizeTriState = (v: unknown): boolean | null | undefined =>
+    v === true ? true : v === false ? false : v === null ? null : undefined;
+
   const merged: LeavePolicySettings = {
     ...defaults,
     ...raw,
     worker_age_category: raw.worker_age_category === 'adolescent' ? 'adolescent' : 'adult',
-    earned_leave_divisor_is_custom: raw.earned_leave_divisor_is_custom,
-    earned_leave_max_cap_is_custom: raw.earned_leave_max_cap_is_custom,
+    earned_leave_divisor_is_custom: normalizeTriState(raw.earned_leave_divisor_is_custom),
+    earned_leave_max_cap_is_custom: normalizeTriState(raw.earned_leave_max_cap_is_custom),
   };
 
   const ageCategory = merged.worker_age_category ?? 'adult';
@@ -494,7 +497,10 @@ export function normalizeLoadedLeavePolicy(
     );
   }
   if (merged.earned_leave_max_cap_is_custom === false) {
-    merged.earned_leave_max_cap = getDefaultEarnedLeaveCapForEstablishment(est, ageCategory);
+    const statutoryCap = getStatutoryEarnedLeaveCapOrNull(est, ageCategory);
+    if (statutoryCap !== null) {
+      merged.earned_leave_max_cap = statutoryCap;
+    }
   }
 
   return merged;
@@ -626,7 +632,7 @@ export function resolveEffectiveLeaveRules(params: {
         ageCategory,
         refDate
       );
-      const statutoryCap = getDefaultEarnedLeaveCapForEstablishment(
+      const statutoryCapOrNull = getStatutoryEarnedLeaveCapOrNull(
         policy.establishment_type,
         ageCategory
       );
@@ -635,17 +641,18 @@ export function resolveEffectiveLeaveRules(params: {
       } else if (policy.earned_leave_divisor_is_custom === false) {
         rule.accrual_rate = statutoryDivisor;
       } else {
-        // Legacy policy without explicit custom flag: preserve stored value rather than silently overwriting
+        // Legacy/unknown provenance (null or undefined): preserve stored value rather than silently overwriting
         rule.accrual_rate =
           policy.earned_leave_divisor > 0 ? policy.earned_leave_divisor : statutoryDivisor;
       }
       if (policy.earned_leave_max_cap_is_custom === true && policy.earned_leave_max_cap > 0) {
         rule.max_accumulation = policy.earned_leave_max_cap;
       } else if (policy.earned_leave_max_cap_is_custom === false) {
-        rule.max_accumulation = statutoryCap;
+        // 0 means no statutory ordinary cap (uncapped/configurable) for newspaper/custom/adolescent road transport
+        rule.max_accumulation = statutoryCapOrNull ?? 0;
       } else {
         rule.max_accumulation =
-          policy.earned_leave_max_cap > 0 ? policy.earned_leave_max_cap : statutoryCap;
+          policy.earned_leave_max_cap > 0 ? policy.earned_leave_max_cap : (statutoryCapOrNull ?? 0);
       }
     } else if (rule.leave_type === 'maternity' && compareIsoDates(refDate, '2025-11-17') >= 0) {
       if (policy.maternity_entitlement_days > 0) {
@@ -1363,7 +1370,7 @@ export function computeAllLeaveBalances(params: {
 
   const ageCategory: WorkerAgeCategory = policy.worker_age_category ?? 'adult';
   const customDivisor =
-    policy.earned_leave_divisor_is_custom === true && policy.earned_leave_divisor > 0
+    policy.earned_leave_divisor_is_custom !== false && policy.earned_leave_divisor > 0
       ? policy.earned_leave_divisor
       : null;
 

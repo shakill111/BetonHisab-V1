@@ -3806,20 +3806,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const userId = stateRef.current.user?.id ?? stateRef.current.profile.id;
     const opEpoch = authEpochRef.current;
     const nowIso = new Date().toISOString();
-    const nextPolicy: LeavePolicySettings = {
+    const normalizeTriState = (v: unknown): boolean | null =>
+      v === true ? true : v === false ? false : null;
+
+    const mergedRaw: LeavePolicySettings = {
       ...stateRef.current.leavePolicy,
       ...patch,
       updated_at: nowIso,
     };
+    const safeAgeCategory: LeavePolicySettings['worker_age_category'] =
+      mergedRaw.worker_age_category === 'adolescent' ? 'adolescent' : 'adult';
+    const nextPolicy: LeavePolicySettings = {
+      ...mergedRaw,
+      worker_age_category: safeAgeCategory,
+      earned_leave_divisor_is_custom: normalizeTriState(mergedRaw.earned_leave_divisor_is_custom),
+      earned_leave_max_cap_is_custom: normalizeTriState(mergedRaw.earned_leave_max_cap_is_custom),
+    };
 
     if (supabase && canMutateSupabaseForUser(userId, isSupabaseConfigured)) {
+      const safeDivisor = Math.min(60, Math.max(1, Math.round(nextPolicy.earned_leave_divisor) || 18));
+      const safeMaxCap = Math.min(366, Math.max(1, Math.round(nextPolicy.earned_leave_max_cap) || 40));
       const res = await supabase.from('leave_policy_settings').upsert(
         {
           user_id: userId,
           establishment_type: nextPolicy.establishment_type,
+          worker_age_category: safeAgeCategory,
           weekly_off_day: nextPolicy.weekly_off_day,
-          earned_leave_divisor: nextPolicy.earned_leave_divisor,
-          earned_leave_max_cap: nextPolicy.earned_leave_max_cap,
+          earned_leave_divisor: safeDivisor,
+          earned_leave_max_cap: safeMaxCap,
+          earned_leave_divisor_is_custom: nextPolicy.earned_leave_divisor_is_custom,
+          earned_leave_max_cap_is_custom: nextPolicy.earned_leave_max_cap_is_custom,
           maternity_entitlement_days: nextPolicy.maternity_entitlement_days,
           festival_holiday_entitlement_days: nextPolicy.festival_holiday_entitlement_days,
           reserve_pending_balance: nextPolicy.reserve_pending_balance,

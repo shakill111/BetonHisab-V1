@@ -279,7 +279,8 @@ export const FinalSettlementPage: React.FC = () => {
         establishmentType: leavePolicy.establishment_type,
         ageCategory: leavePolicy.worker_age_category,
         customElDivisor:
-          leavePolicy.earned_leave_divisor_is_custom === true
+          leavePolicy.earned_leave_divisor_is_custom !== false &&
+          leavePolicy.earned_leave_divisor > 0
             ? leavePolicy.earned_leave_divisor
             : null,
         weeklyOffDay: leavePolicy.weekly_off_day,
@@ -441,7 +442,7 @@ export const FinalSettlementPage: React.FC = () => {
     const segAccrual =
       leaveSourceMode === 'logs' &&
       leaveDivisor === defaultPolicyDiv &&
-      leavePolicy.earned_leave_divisor_is_custom !== true
+      leavePolicy.earned_leave_divisor_is_custom === false
         ? appReconciliation.earnedLeave.segmentedAccrual
         : null;
     const calc = calculateEarnedLeaveFromAttendance({
@@ -525,7 +526,7 @@ export const FinalSettlementPage: React.FC = () => {
       autoSyncLeaveFromTenure &&
       leaveSourceMode === 'logs' &&
       leaveDivisor === defaultPolicyDiv &&
-      leavePolicy.earned_leave_divisor_is_custom !== true
+      leavePolicy.earned_leave_divisor_is_custom === false
         ? appReconciliation.earnedLeave.segmentedAccrual
         : null;
     return calculateEarnedLeaveFromAttendance({
@@ -575,7 +576,7 @@ export const FinalSettlementPage: React.FC = () => {
       leaveSourceMode === 'logs' &&
       nextDivisor === defaultPolicyDiv &&
       Number(nextWorked) === appReconciliation.earnedLeave.appLoggedWorkedDays &&
-      leavePolicy.earned_leave_divisor_is_custom !== true
+      leavePolicy.earned_leave_divisor_is_custom === false
         ? appReconciliation.earnedLeave.segmentedAccrual
         : null;
     const calc = calculateEarnedLeaveFromAttendance({

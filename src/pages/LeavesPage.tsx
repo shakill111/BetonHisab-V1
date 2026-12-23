@@ -258,10 +258,10 @@ export const LeavesPage: React.FC = () => {
   const [policyWeeklyOff, setPolicyWeeklyOff] = useState<number>(leavePolicy.weekly_off_day);
   const [policyDivisor, setPolicyDivisor] = useState<string>(String(leavePolicy.earned_leave_divisor));
   const [policyCap, setPolicyCap] = useState<string>(String(leavePolicy.earned_leave_max_cap));
-  const [policyDivisorIsCustom, setPolicyDivisorIsCustom] = useState<boolean | undefined>(
+  const [policyDivisorIsCustom, setPolicyDivisorIsCustom] = useState<boolean | null | undefined>(
     leavePolicy.earned_leave_divisor_is_custom
   );
-  const [policyCapIsCustom, setPolicyCapIsCustom] = useState<boolean | undefined>(
+  const [policyCapIsCustom, setPolicyCapIsCustom] = useState<boolean | null | undefined>(
     leavePolicy.earned_leave_max_cap_is_custom
   );
   const [policyMaternityDays, setPolicyMaternityDays] = useState<string>(
@@ -276,6 +276,23 @@ export const LeavesPage: React.FC = () => {
   const [policyAllowOverlap, setPolicyAllowOverlap] = useState<boolean>(
     leavePolicy.allow_intentional_overlap
   );
+
+  // Keep policy draft form synced when persisted leavePolicy hydrates or switches account
+  React.useEffect(() => {
+    setPolicyEst(leavePolicy.establishment_type);
+    setPolicyAgeCategory(
+      leavePolicy.worker_age_category === 'adolescent' ? 'adolescent' : 'adult'
+    );
+    setPolicyWeeklyOff(leavePolicy.weekly_off_day);
+    setPolicyDivisor(String(leavePolicy.earned_leave_divisor));
+    setPolicyCap(String(leavePolicy.earned_leave_max_cap));
+    setPolicyDivisorIsCustom(leavePolicy.earned_leave_divisor_is_custom);
+    setPolicyCapIsCustom(leavePolicy.earned_leave_max_cap_is_custom);
+    setPolicyMaternityDays(String(leavePolicy.maternity_entitlement_days));
+    setPolicyFestivalDays(String(leavePolicy.festival_holiday_entitlement_days));
+    setPolicyReservePending(leavePolicy.reserve_pending_balance);
+    setPolicyAllowOverlap(leavePolicy.allow_intentional_overlap);
+  }, [leavePolicy]);
 
   const ownerUserId = user?.id ?? profile.id;
 
@@ -372,7 +389,8 @@ export const LeavesPage: React.FC = () => {
     const ageCat = leavePolicy.worker_age_category ?? 'adult';
     const isCustomDivisor = leavePolicy.earned_leave_divisor_is_custom === true;
     const isLegacyDivisor =
-      leavePolicy.earned_leave_divisor_is_custom === undefined &&
+      (leavePolicy.earned_leave_divisor_is_custom === null ||
+        leavePolicy.earned_leave_divisor_is_custom === undefined) &&
       typeof leavePolicy.earned_leave_divisor === 'number' &&
       leavePolicy.earned_leave_divisor > 0;
     const customDivisorOverride =
@@ -1612,7 +1630,7 @@ export const LeavesPage: React.FC = () => {
                   }}
                   className="app-input w-full min-w-0 text-xs sm:text-sm tabular-nums"
                 />
-                {!isStatutoryEarnedLeaveCapDefined(policyEst) && (
+                {!isStatutoryEarnedLeaveCapDefined(policyEst, policyAgeCategory) && (
                   <p className="mt-1 text-[10px] font-medium text-[var(--text-muted)]">
                     {t('leaves.capConfigurableNote')}
                   </p>

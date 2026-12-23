@@ -298,10 +298,10 @@ export interface LeavePolicySettings {
   weekly_off_day: number; // 0=Sun ... 5=Fri ... 6=Sat
   earned_leave_divisor: number;
   earned_leave_max_cap: number;
-  /** True when user explicitly configured a custom EL divisor (prevents overwriting by statutory defaults). */
-  earned_leave_divisor_is_custom?: boolean;
-  /** True when user explicitly configured a custom EL accumulation cap (prevents overwriting by statutory defaults). */
-  earned_leave_max_cap_is_custom?: boolean;
+  /** True = explicit custom override, False = follow statutory defaults, Null/Undefined = legacy or unknown provenance. */
+  earned_leave_divisor_is_custom?: boolean | null;
+  /** True = explicit custom override, False = follow statutory defaults, Null/Undefined = legacy or unknown provenance. */
+  earned_leave_max_cap_is_custom?: boolean | null;
   maternity_entitlement_days: number;
   festival_holiday_entitlement_days: number;
   reserve_pending_balance: boolean;
