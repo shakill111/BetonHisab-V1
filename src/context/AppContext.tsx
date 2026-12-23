@@ -41,7 +41,7 @@ import type {
   WageScheduleId,
   WorkerProfile,
 } from '../types/rmg';
-import { resolveAlternativeHolidayStatus } from '../utils/fridayDutyEngine';
+import { belongsToOwner, resolveAlternativeHolidayStatus } from '../utils/fridayDutyEngine';
 import {
   applyLeaveStatusTransition,
   createDefaultLeavePolicySettings,
@@ -1997,7 +1997,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const curState = stateRef.current;
         const userId = curState.user?.id ?? curState.profile.id;
         const opEpoch = authEpochRef.current;
-        const existingAtt = curState.attendance.find((a) => a.date === params.date);
+        const existingAtt = curState.attendance.find(
+          (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+        );
         const preservedNote = existingAtt?.note ?? '';
         const isHolidayAdj = Boolean(params.isHolidayAdjustment);
         const resolvedDutyType: AttendanceDutyType =
@@ -2074,7 +2076,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             // reflect the committed attendance without pretending it rolled back in Postgres.
             if (committedAttInFallback) {
               setState((prev) => {
-                const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
+                const existingIdx = prev.attendance.findIndex(
+                  (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+                );
                 const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
                 const attRecord: AttendanceRecord = {
                   id: existingIdx >= 0 ? prev.attendance[existingIdx].id : `att-${Date.now()}`,
@@ -2101,7 +2105,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         setState((prev) => {
-          const existingIdx = prev.attendance.findIndex((a) => a.date === params.date);
+          const existingIdx = prev.attendance.findIndex(
+            (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+          );
           const existingNote = existingIdx >= 0 ? prev.attendance[existingIdx].note : preservedNote;
           const attRecord: AttendanceRecord = {
             id: existingIdx >= 0 ? prev.attendance[existingIdx].id : (resolvedAttId ?? `att-${Date.now()}`),
@@ -2122,7 +2128,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const nextOvertime =
             params.status === 'absent'
-              ? prev.overtime.filter((o) => o.date !== params.date)
+              ? prev.overtime.filter(
+                  (o) => !(belongsToOwner(o.user_id, userId) && o.date === params.date)
+                )
               : prev.overtime;
 
           return {
@@ -2181,7 +2189,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const needsAttendanceFallback =
           !isStrictOvertimeOnly &&
           !shouldRemoveAttendance &&
-          !curState.attendance.some((a) => a.date === params.date) &&
+          !curState.attendance.some(
+            (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+          ) &&
           (effectiveHours > 0 || params.snackBill || params.nightBill);
 
         let resolvedOtId: string | undefined;
@@ -2300,8 +2310,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setState((prev) => {
                 let nextAttendance = prev.attendance;
                 if (deletedAttInFallback) {
-                  nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
-                } else if (insertedAttFallback && !prev.attendance.some((a) => a.date === params.date)) {
+                  nextAttendance = prev.attendance.filter(
+                    (a) => !(belongsToOwner(a.user_id, userId) && a.date === params.date)
+                  );
+                } else if (
+                  insertedAttFallback &&
+                  !prev.attendance.some(
+                    (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+                  )
+                ) {
                   nextAttendance = [
                     {
                       id: `att-${Date.now()}`,
@@ -2317,7 +2334,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
                 let nextOvertime = prev.overtime;
                 if (committedOtInFallback) {
-                  const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+                  const existingOtIdx = prev.overtime.findIndex(
+                    (o) => belongsToOwner(o.user_id, userId) && o.date === params.date
+                  );
                   const otRecord: OvertimeRecord = {
                     id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
                     user_id: userId,
@@ -2337,7 +2356,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
                       : [otRecord, ...prev.overtime];
                 } else if (deletedOtInFallback) {
-                  nextOvertime = prev.overtime.filter((o) => o.date !== params.date);
+                  nextOvertime = prev.overtime.filter(
+                    (o) => !(belongsToOwner(o.user_id, userId) && o.date === params.date)
+                  );
                 }
                 return { ...prev, attendance: nextAttendance, overtime: nextOvertime };
               });
@@ -2348,7 +2369,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         setState((prev) => {
-          const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+          const existingOtIdx = prev.overtime.findIndex(
+            (o) => belongsToOwner(o.user_id, userId) && o.date === params.date
+          );
           let nextOvertime = prev.overtime;
           if (hasOtPayload) {
             const otRecord: OvertimeRecord = {
@@ -2375,8 +2398,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           let nextAttendance = prev.attendance;
           if (shouldRemoveAttendance) {
-            nextAttendance = prev.attendance.filter((a) => a.date !== params.date);
-          } else if (needsAttendanceFallback && !prev.attendance.some((a) => a.date === params.date)) {
+            nextAttendance = prev.attendance.filter(
+              (a) => !(belongsToOwner(a.user_id, userId) && a.date === params.date)
+            );
+          } else if (
+            needsAttendanceFallback &&
+            !prev.attendance.some(
+              (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+            )
+          ) {
             nextAttendance = [
               {
                 id: resolvedFallbackAttId ?? `att-${Date.now()}`,
@@ -2404,7 +2434,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteDayLog = useCallback(
     async (date: string) => {
-      await mutationGuardRef.current.runExclusive(`daylog-delete:${date}`, async () => {
+      await mutationGuardRef.current.runExclusive(`daylog:${date}`, async () => {
         const curState = stateRef.current;
         const userId = curState.user?.id ?? curState.profile.id;
         const opEpoch = authEpochRef.current;
@@ -2481,10 +2511,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setState((prev) => ({
                 ...prev,
                 attendance: confirmedAttDeleted
-                  ? prev.attendance.filter((a) => a.date !== date)
+                  ? prev.attendance.filter(
+                      (a) => !(belongsToOwner(a.user_id, userId) && a.date === date)
+                    )
                   : prev.attendance,
                 overtime: confirmedOtDeleted
-                  ? prev.overtime.filter((o) => o.date !== date)
+                  ? prev.overtime.filter(
+                      (o) => !(belongsToOwner(o.user_id, userId) && o.date === date)
+                    )
                   : prev.overtime,
               }));
             }
@@ -2495,8 +2529,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setState((prev) => ({
           ...prev,
-          attendance: prev.attendance.filter((a) => a.date !== date),
-          overtime: prev.overtime.filter((o) => o.date !== date),
+          attendance: prev.attendance.filter(
+            (a) => !(belongsToOwner(a.user_id, userId) && a.date === date)
+          ),
+          overtime: prev.overtime.filter(
+            (o) => !(belongsToOwner(o.user_id, userId) && o.date === date)
+          ),
         }));
       });
     },
@@ -3194,7 +3232,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       )
                     : prev.attendance;
                 if (committedAttInFallback) {
-                  const existingAttIdx = nextAttendance.findIndex((a) => a.date === params.date);
+                  const existingAttIdx = nextAttendance.findIndex(
+                    (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+                  );
                   const attRecord: AttendanceRecord = {
                     id: existingAttIdx >= 0 ? nextAttendance[existingAttIdx].id : `att-${Date.now()}`,
                     user_id: userId,
@@ -3214,7 +3254,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
                 let nextOvertime = prev.overtime;
                 if (committedOtInFallback) {
-                  const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+                  const existingOtIdx = prev.overtime.findIndex(
+                    (o) => belongsToOwner(o.user_id, userId) && o.date === params.date
+                  );
                   const otRecord: OvertimeRecord = {
                     id: existingOtIdx >= 0 ? prev.overtime[existingOtIdx].id : `ot-${Date.now()}`,
                     user_id: userId,
@@ -3234,7 +3276,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       ? prev.overtime.map((o, idx) => (idx === existingOtIdx ? otRecord : o))
                       : [otRecord, ...prev.overtime];
                 } else if (deletedOtInFallback) {
-                  nextOvertime = prev.overtime.filter((o) => o.date !== params.date);
+                  nextOvertime = prev.overtime.filter(
+                    (o) => !(belongsToOwner(o.user_id, userId) && o.date === params.date)
+                  );
                 }
                 return { ...prev, attendance: nextAttendance, overtime: nextOvertime };
               });
@@ -3262,7 +3306,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 )
               : prev.attendance;
 
-          const existingAttIdx = cleanedAttendance.findIndex((a) => a.date === params.date);
+          const existingAttIdx = cleanedAttendance.findIndex(
+            (a) => belongsToOwner(a.user_id, userId) && a.date === params.date
+          );
           const attRecord: AttendanceRecord = {
             id: existingAttIdx >= 0 ? cleanedAttendance[existingAttIdx].id : (resolvedAttId ?? `att-${Date.now()}`),
             user_id: userId,
@@ -3280,7 +3326,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ? cleanedAttendance.map((a, idx) => (idx === existingAttIdx ? attRecord : a))
               : [attRecord, ...cleanedAttendance];
 
-          const existingOtIdx = prev.overtime.findIndex((o) => o.date === params.date);
+          const existingOtIdx = prev.overtime.findIndex(
+            (o) => belongsToOwner(o.user_id, userId) && o.date === params.date
+          );
           let nextOvertime = prev.overtime;
           if (hasOtPayload) {
             const otRecord: OvertimeRecord = {
@@ -3860,7 +3908,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const userId = curState.user?.id ?? curState.profile.id;
         const opEpoch = authEpochRef.current;
 
-        const lockCheck = canSavePaySlipForMonth(curState.paySlips, slip.month_year);
+        const ownedPaySlips = curState.paySlips.filter((p) => belongsToOwner(p.user_id, userId));
+        const lockCheck = canSavePaySlipForMonth(ownedPaySlips, slip.month_year);
         if (!lockCheck.allowed) {
           const lockedErr = new MutationError(
             classifySupabaseError(

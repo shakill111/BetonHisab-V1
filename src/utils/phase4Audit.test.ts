@@ -1,0 +1,867 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type {
+  AttendanceRecord,
+  HolidayEvent,
+  LeaveRequest,
+  OvertimeRecord,
+  PaySlip,
+  WageGrade,
+  WorkerProfile,
+} from '../types/rmg';
+import {
+  DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
+  calculateHourlyOtRate,
+  calculateMonthlyPayroll,
+  resolveOvertimeEntryPurePay,
+} from './calculations';
+import {
+  buildAlternativeHolidayLinks,
+  calculateTimeRangeDuration,
+  checkOvertimeDutyConflict,
+  isOvertimeOnlyDutyForDate,
+  isOvertimeOnlyDutyRecord,
+  validateGeneralDutyInput,
+} from './fridayDutyEngine';
+import { buildMonthlyGroupedHistory } from './historyGrouping';
+import { classifyCalendarDay } from './leaveHolidayEngine';
+import { buildPaySlipMonthSummaries, calculateMonthSalary } from './salaryEngine';
+import { buildYearlyReportData } from './yearlyReportEngine';
+import { reconcileAppDataForSettlement } from './finalSettlementEngine';
+import { DEMO_WORKER_ID } from './authSessionHelpers';
+
+const OWNER = 'user-phase4-owner';
+const OTHER = 'user-phase4-other';
+
+const GRADE: WageGrade = {
+  id: 'g4',
+  grade_name: 'Grade 4',
+  grade_name_bn: 'গ্রেড ৪',
+  basic_wage: 8114,
+  house_rent: 4057,
+  medical: 750,
+  conveyance: 450,
+  food: 1250,
+  default_ot_rate: calculateHourlyOtRate(8114, null, 0),
+};
+
+const PROFILE: WorkerProfile = {
+  id: OWNER,
+  full_name: 'Phase 4 Worker',
+  worker_id: 'BH-P4-001',
+  company_id: 'comp-1',
+  branch: 'Dhaka',
+  grade_id: 'g4',
+  designation: 'operator',
+  join_date: '2024-01-01',
+  base_salary: 14621,
+  attendance_bonus: 500,
+  target_bonus: 0,
+  festival_bonus: 0,
+  dearness_allowance: 0,
+  snack_bill_rate: 40,
+  night_bill_rate: 100,
+  custom_ot_rate: null,
+};
+
+const HOURLY_OT_RATE = calculateHourlyOtRate(GRADE.basic_wage, null, 0);
+
+// ============================================================================
+// P4-01: Split-shift stored historical OT amount respects daily cap & strips allowances once
+// ============================================================================
+test('P4-01: resolveOvertimeEntryPurePay prorates historical stored amount under cap without double-counting allowances', () => {
+  const recordedHours = 10;
+  const cappedHours = 6;
+  const storedAtRecorded = Number((recordedHours * HOURLY_OT_RATE + 40 + 100).toFixed(2));
+
+  const resolved = resolveOvertimeEntryPurePay({
+    hours: cappedHours,
+    recordedHours,
+    hourlyOtRate: HOURLY_OT_RATE,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: storedAtRecorded,
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  const expectedPure = Number((cappedHours * HOURLY_OT_RATE).toFixed(2));
+  assert.ok(
+    Math.abs(resolved.pureOtPay - expectedPure) < 0.05,
+    `Expected prorated pure OT ~${expectedPure}, got ${resolved.pureOtPay}`
+  );
+  assert.equal(resolved.rowAllowances, 140);
+  assert.equal(resolved.combinedPay, Number((resolved.pureOtPay + 140).toFixed(2)));
+});
+
+test('P4-01: resolveOvertimeEntryPurePay preserves historical stored rate when capped proportionally', () => {
+  const historicalRate = 100;
+  const recordedHours = 10;
+  const cappedHours = 6;
+  // Pass a DIFFERENT current grade rate so we verify historical stored rate is preserved
+  const resolved = resolveOvertimeEntryPurePay({
+    hours: cappedHours,
+    recordedHours,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: false,
+    storedCalculatedAmount: historicalRate * recordedHours,
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(resolved.pureOtPay, 600);
+  assert.equal(resolved.combinedPay, 600);
+});
+
+test('P4-01: resolveOvertimeEntryPurePay returns 0 pure OT when capped hours is 0', () => {
+  const resolved = resolveOvertimeEntryPurePay({
+    hours: 0,
+    recordedHours: 4,
+    hourlyOtRate: HOURLY_OT_RATE,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 4 * HOURLY_OT_RATE + 40,
+    snackRate: 40,
+    nightRate: 100,
+  });
+
+  assert.equal(resolved.pureOtPay, 0);
+  assert.equal(resolved.hours, 0);
+});
+
+test('P4-01: calculateMonthlyPayroll caps cumulative split-shift OT at 16h/day even with stored calculated_amount', () => {
+  const att: AttendanceRecord[] = [
+    {
+      id: 'a1',
+      user_id: OWNER,
+      date: '2026-03-02',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const ot: OvertimeRecord[] = [
+    {
+      id: 'o1',
+      user_id: OWNER,
+      date: '2026-03-02',
+      hours: 10,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: Number((10 * HOURLY_OT_RATE + 40).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'o2',
+      user_id: OWNER,
+      date: '2026-03-02',
+      hours: 10,
+      snack_bill: false,
+      night_bill: true,
+      calculated_amount: Number((10 * HOURLY_OT_RATE + 100).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-03',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance: att,
+    overtime: ot,
+  });
+
+  assert.equal(payroll.recordedOtHours, 20);
+  assert.equal(payroll.payableOtHours, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS);
+  assert.equal(payroll.snackBillCount, 1);
+  assert.equal(payroll.nightBillCount, 1);
+  assert.ok(
+    Math.abs(payroll.otAmount - DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS * HOURLY_OT_RATE) < 0.1,
+    `Expected capped OT pay ~${DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS * HOURLY_OT_RATE}, got ${payroll.otAmount}`
+  );
+});
+
+// ============================================================================
+// P4-02: Absent day with lingering OT pays 0 OT, 0 bills, 0 OT-only duty days across engines
+// ============================================================================
+test('P4-02: absent day with lingering OT yields zero OT pay, zero bills, and zero OT-only days across all engines', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'a-present',
+      user_id: OWNER,
+      date: '2026-03-01',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+    {
+      id: 'a-absent',
+      user_id: OWNER,
+      date: '2026-03-02',
+      status: 'absent',
+      note: 'Absent',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'o-absent-linger',
+      user_id: OWNER,
+      date: '2026-03-02',
+      hours: 5,
+      snack_bill: true,
+      night_bill: true,
+      calculated_amount: Number((5 * HOURLY_OT_RATE + 140).toFixed(2)),
+      duty_type: 'overtime_duty',
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-03',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+  });
+  assert.equal(payroll.recordedOtHours, 0);
+  assert.equal(payroll.payableOtHours, 0);
+  assert.equal(payroll.otAmount, 0);
+  assert.equal(payroll.snackBillCount, 0);
+  assert.equal(payroll.nightBillCount, 0);
+  assert.equal(payroll.fridayOvertimeDutyDays, 0);
+
+  const salary = calculateMonthSalary(OWNER, 3, 2026, {
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+  });
+  assert.equal(salary.otHours, 0);
+  assert.equal(salary.otAmount, 0);
+  assert.equal(salary.allowances, 0);
+
+  const history = buildMonthlyGroupedHistory({
+    attendance,
+    overtime,
+    grade: GRADE,
+    ownerUserId: OWNER,
+    profile: PROFILE,
+  });
+  const march = history.find((g) => g.monthYear === '2026-03');
+  assert.ok(march);
+  assert.equal(march.totalOtHours, 0);
+  assert.equal(march.fridayOvertimeOnlyCount, 0);
+  const absentLog = march.logs.find((l) => l.date === '2026-03-02');
+  assert.ok(absentLog);
+  assert.equal(absentLog.payableOtHours, 0);
+  assert.equal(absentLog.breakdown.otComponent, 0);
+
+  const settlement = reconcileAppDataForSettlement({
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves: [],
+    holidayEvents: [],
+    leaveAdjustments: [],
+    paySlips: [],
+    joinDate: '2024-01-01',
+    separationDate: '2026-03-31',
+    userId: OWNER,
+  });
+  assert.equal(settlement.lifetimeStats.totalOtHours, 0);
+  assert.equal(settlement.lifetimeStats.snackCount, 0);
+  assert.equal(settlement.lifetimeStats.nightCount, 0);
+  assert.equal(settlement.lifetimeStats.totalOtAndBillPay, 0);
+  const marchUnpaid = settlement.unpaid.unpaidMonths.find((m) => m.monthYear === '2026-03');
+  assert.ok(marchUnpaid);
+  assert.equal(marchUnpaid.otHours, 0);
+  assert.equal(marchUnpaid.snackNightPay, 0);
+});
+
+test('P4-02: reconcileAppDataForSettlement enforces cumulative daily 16h payable cap on split-shift OT', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'a1',
+      user_id: OWNER,
+      date: '2026-03-05',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'o1',
+      user_id: OWNER,
+      date: '2026-03-05',
+      hours: 12,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: Number((12 * HOURLY_OT_RATE + 40).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'o2',
+      user_id: OWNER,
+      date: '2026-03-05',
+      hours: 8,
+      snack_bill: false,
+      night_bill: true,
+      calculated_amount: Number((8 * HOURLY_OT_RATE + 100).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  const settlement = reconcileAppDataForSettlement({
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves: [],
+    holidayEvents: [],
+    leaveAdjustments: [],
+    paySlips: [],
+    joinDate: '2024-01-01',
+    separationDate: '2026-03-31',
+    userId: OWNER,
+  });
+
+  // Recorded hours kept in lifetimeStats, payable hours capped at 16h in unpaidMonths & pay
+  assert.equal(settlement.lifetimeStats.totalOtHours, 20);
+  const expectedCappedPay = Number((DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS * HOURLY_OT_RATE + 140).toFixed(2));
+  assert.ok(
+    Math.abs(settlement.lifetimeStats.totalOtAndBillPay - expectedCappedPay) < 0.1,
+    `Expected capped settlement OT+bill ~${expectedCappedPay}, got ${settlement.lifetimeStats.totalOtAndBillPay}`
+  );
+  const march = settlement.unpaid.unpaidMonths.find((m) => m.monthYear === '2026-03');
+  assert.ok(march);
+  assert.equal(march.otHours, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS);
+});
+
+// ============================================================================
+// P4-03: buildMonthlyGroupedHistory dedupes attendance, aggregates OT, scopes owner, caps daily OT
+// ============================================================================
+test('P4-03: buildMonthlyGroupedHistory aggregates split-shift OT, dedupes attendance, excludes foreign owner rows, and caps payable hours', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'a-old',
+      user_id: OWNER,
+      date: '2026-04-02',
+      status: 'absent',
+      note: 'old',
+      is_holiday_adjustment: false,
+      created_at: '2026-04-02T08:00:00Z',
+    },
+    {
+      id: 'a-new',
+      user_id: OWNER,
+      date: '2026-04-02',
+      status: 'present',
+      note: 'new',
+      is_holiday_adjustment: false,
+      created_at: '2026-04-02T12:00:00Z',
+    },
+    {
+      id: 'a-foreign',
+      user_id: OTHER,
+      date: '2026-04-03',
+      status: 'present',
+      note: 'foreign',
+      is_holiday_adjustment: false,
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'o1',
+      user_id: OWNER,
+      date: '2026-04-02',
+      hours: 10,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: Number((10 * HOURLY_OT_RATE + 40).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'o2',
+      user_id: OWNER,
+      date: '2026-04-02',
+      hours: 9,
+      snack_bill: false,
+      night_bill: true,
+      calculated_amount: Number((9 * HOURLY_OT_RATE + 100).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+    {
+      id: 'o-foreign',
+      user_id: OTHER,
+      date: '2026-04-03',
+      hours: 4,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 500,
+      duty_type: 'overtime_duty',
+    },
+  ];
+
+  const groups = buildMonthlyGroupedHistory({
+    attendance,
+    overtime,
+    grade: GRADE,
+    ownerUserId: OWNER,
+    profile: PROFILE,
+  });
+
+  assert.equal(groups.length, 1);
+  const april = groups[0];
+  assert.equal(april.monthYear, '2026-04');
+  assert.equal(april.logs.length, 1, 'Foreign owner row must be excluded');
+  const day = april.logs[0];
+  assert.equal(day.att?.id, 'a-new', 'Newest attendance record must win dedupe');
+  assert.equal(day.otEntries?.length, 2);
+  assert.equal(day.recordedOtHours, 19);
+  assert.equal(day.payableOtHours, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS);
+  assert.equal(day.ot?.hours, 19);
+});
+
+// ============================================================================
+// P4-06: fridayDutyEngine invariants
+// ============================================================================
+test('P4-06: isOvertimeOnlyDutyRecord and isOvertimeOnlyDutyForDate return false when attendance exists (including absent)', () => {
+  const ot: OvertimeRecord = {
+    id: 'o1',
+    user_id: OWNER,
+    date: '2026-05-01',
+    hours: 4,
+    snack_bill: false,
+    night_bill: false,
+    calculated_amount: 300,
+    duty_type: 'overtime_duty',
+  };
+  const absentAtt: AttendanceRecord = {
+    id: 'a1',
+    user_id: OWNER,
+    date: '2026-05-01',
+    status: 'absent',
+    note: '',
+    is_holiday_adjustment: false,
+    duty_type: 'normal',
+  };
+
+  assert.equal(isOvertimeOnlyDutyRecord(ot, null), true);
+  assert.equal(isOvertimeOnlyDutyRecord(ot, absentAtt), false);
+  assert.equal(isOvertimeOnlyDutyForDate([ot], null), true);
+  assert.equal(isOvertimeOnlyDutyForDate([ot], absentAtt), false);
+});
+
+test('P4-06: calculateTimeRangeDuration rejects zero-length range and computes overnight + break correctly', () => {
+  const zeroRange = calculateTimeRangeDuration({ startTime: '08:00', endTime: '08:00', breakMinutes: 0 });
+  assert.equal(zeroRange.isValid, false);
+  assert.equal(zeroRange.hours, 0);
+
+  const overnight = calculateTimeRangeDuration({ startTime: '22:00', endTime: '02:00', breakMinutes: 30 });
+  assert.equal(overnight.isValid, true);
+  assert.equal(overnight.spansMidnight, true);
+  assert.equal(overnight.netMinutes, 210);
+  assert.equal(overnight.hours, 3.5);
+});
+
+test('P4-06: buildAlternativeHolidayLinks, validateGeneralDutyInput, and checkOvertimeDutyConflict enforce owner scoping & surface conflicts', () => {
+  const records: AttendanceRecord[] = [
+    {
+      id: 'w1',
+      user_id: OWNER,
+      date: '2026-05-01',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'general_duty',
+      alternative_holiday_date: '2026-05-05',
+      holiday_reason: 'Factory shift',
+    },
+    {
+      id: 'w2',
+      user_id: OWNER,
+      date: '2026-05-08',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'general_duty',
+      alternative_holiday_date: '2026-05-05',
+      holiday_reason: 'Duplicate alt holiday',
+    },
+    {
+      id: 'w-foreign',
+      user_id: OTHER,
+      date: '2026-05-15',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'general_duty',
+      alternative_holiday_date: '2026-05-18',
+      holiday_reason: 'Other worker',
+    },
+  ];
+
+  const links = buildAlternativeHolidayLinks(records, '2026-05-20', OWNER);
+  assert.equal(links.links.length, 2, 'Foreign owner general duty link must be ignored');
+  assert.equal(links.conflicts.length, 1, 'Duplicate alternative holiday date must be reported');
+  assert.equal(links.conflicts[0].holidayDate, '2026-05-05');
+
+  const val = validateGeneralDutyInput({
+    workDate: '2026-05-22',
+    alternativeHolidayDate: '2026-05-18',
+    attendance: records,
+    overtime: [],
+    ownerUserId: OWNER,
+  });
+  assert.equal(val.holidayConflictWith, null, 'Foreign owner link must not trigger conflict');
+
+  const foreignAtt: AttendanceRecord[] = [
+    {
+      id: 'af',
+      user_id: OTHER,
+      date: '2026-05-22',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'general_duty',
+    },
+  ];
+  const otConflict = checkOvertimeDutyConflict({
+    workDate: '2026-05-22',
+    attendance: foreignAtt,
+    overtime: [],
+    ownerUserId: OWNER,
+  });
+  assert.equal(
+    otConflict.hasExistingGeneralOrAttendance,
+    false,
+    'Foreign owner attendance must not trigger OT conflict'
+  );
+});
+
+// ============================================================================
+// P4-08: classifyCalendarDay precedence
+// ============================================================================
+test('P4-08: classifyCalendarDay prioritizes absent over lingering OT, festival over government holiday, excludes cancelled holidays, and respects weekly_off_override', () => {
+  const absentAtt: AttendanceRecord = {
+    id: 'a1',
+    user_id: OWNER,
+    date: '2026-03-26',
+    status: 'absent',
+    note: '',
+    is_holiday_adjustment: false,
+    duty_type: 'normal',
+  };
+  const lingeringOt: OvertimeRecord = {
+    id: 'o1',
+    user_id: OWNER,
+    date: '2026-03-26',
+    hours: 3,
+    snack_bill: false,
+    night_bill: false,
+    calculated_amount: 200,
+    duty_type: 'overtime_duty',
+  };
+  assert.equal(
+    classifyCalendarDay({ isoDate: '2026-03-26', att: absentAtt, otEntries: [lingeringOt] }),
+    'absent'
+  );
+
+  const festivalEvent: HolidayEvent = {
+    id: 'h-fest',
+    user_id: OWNER,
+    date: '2026-03-26',
+    name_en: 'Eid-ul-Fitr',
+    name_bn: 'ঈদুল ফিতর',
+    event_type: 'festival_holiday',
+    is_paid: true,
+    status: 'active',
+    effective_year: 2026,
+  };
+  const govtEvent: HolidayEvent = {
+    id: 'h-govt',
+    user_id: OWNER,
+    date: '2026-03-26',
+    name_en: 'Independence Day',
+    name_bn: 'স্বাধীনতা দিবস',
+    event_type: 'government_holiday',
+    is_paid: true,
+    status: 'active',
+    effective_year: 2026,
+  };
+  assert.equal(
+    classifyCalendarDay({
+      isoDate: '2026-03-26',
+      holidayEventsForDate: [govtEvent, festivalEvent],
+    }),
+    'festival_holiday'
+  );
+
+  assert.equal(
+    classifyCalendarDay({
+      isoDate: '2026-03-26',
+      holidayEventsForDate: [{ ...festivalEvent, status: 'cancelled' }],
+    }),
+    'none'
+  );
+
+  const weeklyOffOverride: HolidayEvent = {
+    id: 'h-override',
+    user_id: OWNER,
+    date: '2026-03-25', // Wednesday
+    name_en: 'Shifted weekly off',
+    name_bn: 'পরিবর্তিত সাপ্তাহিক ছুটি',
+    event_type: 'weekly_off_override',
+    is_paid: true,
+    status: 'active',
+    effective_year: 2026,
+  };
+  assert.equal(
+    classifyCalendarDay({
+      isoDate: '2026-03-25',
+      holidayEventsForDate: [weeklyOffOverride],
+      weeklyOffDay: 5,
+    }),
+    'weekly_off'
+  );
+});
+
+// ============================================================================
+// P4-09: BLA Sec. 118(3) festival holiday breakdown exposed separately without double-counting
+// ============================================================================
+test('P4-09: BLA Sec. 118(3) festival holiday breakdown is exposed separately without double-counting holidayDutyBonus', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'a-fest',
+      user_id: OWNER,
+      date: '2026-03-20',
+      status: 'holiday_duty',
+      note: 'Eid duty',
+      is_holiday_adjustment: false,
+      duty_type: 'holiday_duty',
+    },
+  ];
+  const holidayEvents: HolidayEvent[] = [
+    {
+      id: 'h-fest',
+      user_id: OWNER,
+      date: '2026-03-20',
+      name_en: 'Eid-ul-Fitr',
+      name_bn: 'ঈদুল ফিতর',
+      event_type: 'festival_holiday',
+      is_paid: true,
+      status: 'active',
+      effective_year: 2026,
+    },
+  ];
+
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-03',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime: [],
+    holidayEvents,
+  });
+
+  assert.equal(payroll.festivalHolidayDutyDays, 1);
+  assert.equal(payroll.festivalHolidaySubstituteHolidaysEarned, 1);
+  assert.equal(payroll.festivalHolidayCompensatoryWageDays, 2);
+  const expectedOneDayWage = Number((GRADE.basic_wage / 30).toFixed(2));
+  const expectedTwoDayWage = Number(((GRADE.basic_wage / 30) * 2).toFixed(2));
+  assert.equal(payroll.holidayDutyBonus, expectedOneDayWage);
+  assert.equal(payroll.festivalHolidayCompensatoryWageEstimate, expectedTwoDayWage);
+  // netSalary must include legacy holidayDutyBonus ONCE and MUST NOT double-add festivalHolidayCompensatoryWageEstimate
+  assert.equal(payroll.netSalary, Number((payroll.grossBaseSalary + payroll.holidayDutyBonus + payroll.attendanceBonusEarned).toFixed(2)));
+
+  const salary = calculateMonthSalary(OWNER, 3, 2026, {
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime: [],
+    holidayEvents,
+  });
+  assert.equal(salary.festivalHolidaySubstituteHolidaysEarned, 1);
+  assert.equal(salary.festivalHolidayCompensatoryWageDays, 2);
+  assert.equal(salary.festivalHolidayCompensatoryWageEstimate, expectedTwoDayWage);
+  // Payslip uses zero_absence_and_min_present (26+ days); live monthly projection uses zero_absence by default.
+  assert.equal(salary.netPay, Number((payroll.netSalary - payroll.attendanceBonusEarned).toFixed(2)));
+});
+
+// ============================================================================
+// P4-10 & Cross-screen parity + Locked payslip immutability + Demo Mode isolation
+// ============================================================================
+test('P4-10: cross-screen parity across Dashboard payroll, Salary summary/detail, and Yearly report with custom weeklyOffDay', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'a1',
+      user_id: OWNER,
+      date: '2026-06-05',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const overtime: OvertimeRecord[] = [
+    {
+      id: 'o1',
+      user_id: OWNER,
+      date: '2026-06-05',
+      hours: 3,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: Number((3 * HOURLY_OT_RATE + 40).toFixed(2)),
+      duty_type: 'regular_ot',
+    },
+  ];
+  const leaves: LeaveRequest[] = [];
+  const holidayEvents: HolidayEvent[] = [];
+
+  const dash = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-06',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    weeklyOffDay: 4, // Thursday custom weekly off
+  });
+  const salDetail = calculateMonthSalary(OWNER, 6, 2026, {
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    weeklyOffDay: 4,
+  });
+  const salList = buildPaySlipMonthSummaries({
+    userId: OWNER,
+    selectedYear: 2026,
+    currentMonthYear: '2026-06',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    weeklyOffDay: 4,
+    paySlips: [],
+  }).find((m) => m.monthYear === '2026-06');
+  const yearly = buildYearlyReportData({
+    userId: OWNER,
+    year: 2026,
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    weeklyOffDay: 4,
+    paySlips: [],
+    language: 'en',
+  }).months.find((m) => m.monthYear === '2026-06');
+
+  assert.equal(salDetail.holidayDutyBonus, dash.holidayDutyBonus);
+  assert.equal(salDetail.otHours, dash.payableOtHours);
+  assert.equal(salDetail.otAmount, dash.otAmount);
+  assert.equal(salDetail.allowances, dash.otBillsPay);
+  // Under default live projection (zero_absence) vs payslip (zero_absence_and_min_present),
+  // the only difference on 1 logged day is the attendance bonus (500).
+  assert.equal(salDetail.netPay, Number((dash.netSalary - dash.attendanceBonusEarned).toFixed(2)));
+  assert.ok(salList);
+  assert.equal(salList.estimatedNet, salDetail.netPay);
+  assert.equal(salList.otHours, dash.payableOtHours);
+  assert.ok(yearly);
+  assert.equal(yearly.netSalary, salDetail.netPay);
+  assert.equal(yearly.otHours, dash.payableOtHours);
+
+  // Locked payslip remains immutable in summaries & yearly report
+  const lockedSlip: PaySlip = {
+    id: 'ps-locked',
+    user_id: OWNER,
+    month_year: '2026-06',
+    basic_salary: 14621,
+    ot_amount: 999,
+    allowances: 120,
+    festival_bonus: 0,
+    attendance_bonus: 500,
+    target_bonus: 0,
+    advance_deduction: 0,
+    other_deduction: 0,
+    deductions: 0,
+    net_salary: 16240,
+    ot_hours: 12,
+    present_days: 26,
+    absent_days: 0,
+    locked: true,
+  };
+  const lockedSummary = buildPaySlipMonthSummaries({
+    userId: OWNER,
+    selectedYear: 2026,
+    currentMonthYear: '2026-06',
+    profile: PROFILE,
+    grade: GRADE,
+    attendance,
+    overtime,
+    leaves,
+    holidayEvents,
+    weeklyOffDay: 4,
+    paySlips: [lockedSlip],
+  }).find((m) => m.monthYear === '2026-06');
+  assert.equal(lockedSummary?.isLocked, true);
+  assert.equal(lockedSummary?.estimatedNet, 16240);
+  assert.equal(lockedSummary?.otHours, 12);
+
+  // Demo worker ID stays strictly isolated from real owner rows
+  const demoPayroll = calculateMonthlyPayroll({
+    userId: DEMO_WORKER_ID,
+    monthYear: '2026-06',
+    profile: { ...PROFILE, id: DEMO_WORKER_ID },
+    grade: GRADE,
+    attendance,
+    overtime,
+  });
+  assert.equal(demoPayroll.presentDays, 0);
+  assert.equal(demoPayroll.payableOtHours, 0);
+});
+
+// ============================================================================
+// P4-04 / P4-05 / P4-07 / P4-11: Static source contract assertions
+// ============================================================================
+test('P4-04/P4-05/P4-11: AppContext shares daylog:${date} mutex and enforces belongsToOwner across day-log and savePaySlip mutations', () => {
+  const src = readFileSync(resolve(process.cwd(), 'src/context/AppContext.tsx'), 'utf8');
+  assert.equal(src.includes('daylog-delete:'), false, 'deleteDayLog must not use a separate mutex key');
+  const sharedMutexMatches = src.match(/runExclusive\(`daylog:\$\{/g) ?? [];
+  assert.ok(sharedMutexMatches.length >= 4, `Expected >= 4 shared daylog mutex guards, found ${sharedMutexMatches.length}`);
+  assert.ok(
+    src.includes('const ownedPaySlips = curState.paySlips.filter((p) => belongsToOwner(p.user_id, userId));'),
+    'savePaySlip must scope lock check to owned payslips'
+  );
+});
+
+test('P4-07: DailyLogBottomSheet passes holiday_duty dutyType and ownerUserId scoping', () => {
+  const src = readFileSync(resolve(process.cwd(), 'src/components/DailyLogBottomSheet.tsx'), 'utf8');
+  assert.ok(
+    src.includes("dutyType: activeChoiceMeta.status === 'holiday_duty' ? 'holiday_duty' : 'normal'"),
+    'DailyLogBottomSheet must send dutyType: holiday_duty for holiday_duty status'
+  );
+  assert.ok(src.includes('ownerUserId = user?.id ?? profile.id'));
+  assert.ok(src.includes('buildAlternativeHolidayLinks(attendance, todayIso, ownerUserId)'));
+  assert.ok(src.includes('[attendance, entrySource, leavePolicy.weekly_off_day, overtime, ownerUserId]'));
+});

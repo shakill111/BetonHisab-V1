@@ -90,6 +90,7 @@ export function resolveAllowanceRates(
  */
 export function resolveOvertimeEntryPurePay(params: {
   hours: number;
+  recordedHours?: number;
   hourlyOtRate: number;
   snackBill?: boolean;
   nightBill?: boolean;
@@ -106,6 +107,10 @@ export function resolveOvertimeEntryPurePay(params: {
   combinedPay: number;
 } {
   const safeHours = sanitizeNonNegativeNumber(params.hours, 0);
+  const safeRecordedHours =
+    params.recordedHours !== undefined
+      ? sanitizeNonNegativeNumber(params.recordedHours, safeHours)
+      : safeHours;
   const safeRate = sanitizeNonNegativeNumber(params.hourlyOtRate, 0);
   const safeSnackRate = sanitizeNonNegativeNumber(params.snackRate, DEFAULT_SNACK_BILL_BDT);
   const safeNightRate = sanitizeNonNegativeNumber(params.nightRate, DEFAULT_NIGHT_BILL_BDT);
@@ -115,17 +120,29 @@ export function resolveOvertimeEntryPurePay(params: {
   const rowAllowances = roundCurrency(snackAllowance + nightAllowance);
 
   const expectedPureOt = roundCurrency(safeHours * safeRate);
+  const expectedRecordedPureOt = roundCurrency(safeRecordedHours * safeRate);
   const storedAmount = sanitizeNonNegativeNumber(params.storedCalculatedAmount, 0);
 
   let pureOtPay = expectedPureOt;
   if (storedAmount > 0) {
+    // Strip embedded snack/night allowances relative to the ORIGINAL recorded hours
+    // so capping split-shift days neither double-counts allowances nor bypasses the cap.
+    let historicalPureOt = roundCurrency(storedAmount);
     if (
       rowAllowances > 0 &&
-      Math.abs(storedAmount - (expectedPureOt + rowAllowances)) < 1.5
+      Math.abs(storedAmount - (expectedRecordedPureOt + rowAllowances)) < 1.5
     ) {
-      pureOtPay = Math.max(0, roundCurrency(storedAmount - rowAllowances));
+      historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
+    }
+
+    if (safeHours < safeRecordedHours) {
+      // Enforce the daily payable-hour cap proportionally while preserving historical stored rates.
+      pureOtPay =
+        safeRecordedHours > 0
+          ? roundCurrency(historicalPureOt * (safeHours / safeRecordedHours))
+          : 0;
     } else {
-      pureOtPay = roundCurrency(storedAmount);
+      pureOtPay = historicalPureOt;
     }
   }
 
@@ -428,6 +445,11 @@ export type SalaryBaseMode = 'grade_gross' | 'profile_then_grade';
 export type AttendanceBonusMode = 'zero_absence_only' | 'zero_absence_and_min_present';
 
 export const DEFAULT_DAILY_WAGE_DIVISOR = 30;
+/**
+ * Application/payability guardrail matching the database CHECK (hours >= 0 and hours <= 16) constraint.
+ * NOTE: This is NOT a Bangladesh Labour Act statutory limit — BLA Sec. 100/102/108 specify 8h normal
+ * (max 10h inclusive of OT) daily and 48h normal (max 60h) weekly limits.
+ */
 export const DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS = 16;
 export const DEFAULT_ATTENDANCE_BONUS_MIN_PRESENT_DAYS = 26;
 export const DEFAULT_ATTENDANCE_BONUS_FALLBACK_BDT = 0;
@@ -526,6 +548,10 @@ export interface MonthlyPayrollCoreResult {
   unpaidLeaveDays: number;
   unpaidLeaveDeduction: number;
   festivalHolidayDutyDays: number;
+  /** Separate BLA Sec. 118(3) statutory breakdown (1 substitute holiday + 2 days compensatory wages per duty day; NOT double-counted into netPay). */
+  festivalHolidaySubstituteHolidaysEarned: number;
+  festivalHolidayCompensatoryWageDays: number;
+  festivalHolidayCompensatoryWageEstimate: number;
   advanceDeduction: number;
   otherDeduction: number;
   totalDeductions: number;
@@ -636,6 +662,12 @@ export function computeMonthlyPayrollCore(
   const usedPayableHoursByDate = new Map<string, number>();
 
   for (const entry of monthOvertime) {
+    const attForDate = attByDate.get(entry.date);
+    // Consistent with calculateDailyEarningBreakdown & atomic DB RPCs: absent days never pay OT or allowances.
+    if (attForDate?.status === 'absent') {
+      continue;
+    }
+
     const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
     let cappedHours = rawHours;
     if (typeof maxPayableDailyOtHours === 'number' && Number.isFinite(maxPayableDailyOtHours)) {
@@ -652,7 +684,6 @@ export function computeMonthlyPayrollCore(
     if (entry.snack_bill) snackBillCount += 1;
     if (entry.night_bill) nightBillCount += 1;
 
-    const attForDate = attByDate.get(entry.date);
     if (isOvertimeOnlyDutyRecord(entry, attForDate)) {
       fridayOvertimeDutyDays += 1;
       fridayOvertimeHours += rawHours;
@@ -662,6 +693,7 @@ export function computeMonthlyPayrollCore(
 
     const resolved = resolveOvertimeEntryPurePay({
       hours: cappedHours,
+      recordedHours: rawHours,
       hourlyOtRate,
       snackBill: entry.snack_bill,
       nightBill: entry.night_bill,
@@ -712,6 +744,12 @@ export function computeMonthlyPayrollCore(
     monthYear,
     monthOvertime,
     ownerUserId
+  );
+  // BLA Sec. 118(3) statutory breakdown kept separately so legacy holidayDutyBonus is never double-counted.
+  const festivalHolidaySubstituteHolidaysEarned = festivalHolidayDutyDays;
+  const festivalHolidayCompensatoryWageDays = festivalHolidayDutyDays * 2;
+  const festivalHolidayCompensatoryWageEstimate = roundCurrency(
+    ((safeBasicWage + dearnessAllowance) / safeDivisor) * festivalHolidayCompensatoryWageDays
   );
 
   // Legacy unadjusted holiday/Friday duty adds 1 day of statutory wage (Basic + DA) per duty day
@@ -785,6 +823,9 @@ export function computeMonthlyPayrollCore(
     unpaidLeaveDays,
     unpaidLeaveDeduction,
     festivalHolidayDutyDays,
+    festivalHolidaySubstituteHolidaysEarned,
+    festivalHolidayCompensatoryWageDays,
+    festivalHolidayCompensatoryWageEstimate,
     advanceDeduction: cleanAdvance,
     otherDeduction: cleanOther,
     totalDeductions,
@@ -830,6 +871,9 @@ export interface MonthlyPayrollSummary {
   unpaidLeaveDays: number;
   unpaidLeaveDeduction: number;
   festivalHolidayDutyDays: number;
+  festivalHolidaySubstituteHolidaysEarned?: number;
+  festivalHolidayCompensatoryWageDays?: number;
+  festivalHolidayCompensatoryWageEstimate?: number;
   netSalary: number;
 }
 
@@ -916,6 +960,9 @@ export function calculateMonthlyPayroll(params: {
     unpaidLeaveDays: core.unpaidLeaveDays,
     unpaidLeaveDeduction: core.unpaidLeaveDeduction,
     festivalHolidayDutyDays: core.festivalHolidayDutyDays,
+    festivalHolidaySubstituteHolidaysEarned: core.festivalHolidaySubstituteHolidaysEarned,
+    festivalHolidayCompensatoryWageDays: core.festivalHolidayCompensatoryWageDays,
+    festivalHolidayCompensatoryWageEstimate: core.festivalHolidayCompensatoryWageEstimate,
     netSalary: core.netPay,
   };
 }

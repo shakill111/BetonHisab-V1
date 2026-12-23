@@ -650,7 +650,9 @@ test('finalSettlementEngine defaults to 18-day adult factory divisor (14 adolesc
     paySlips: [],
   });
   assert.equal(recon.lifetimeStats.presentDays, 1);
-  assert.equal(recon.lifetimeStats.totalOtHours, 10);
+  // Phase 4 (P4-02/P4-06): 2026-03-06 has status='absent', so its lingering 6h OT is suppressed;
+  // only the canonical OT-only duty on 2026-03-13 (4h, no attendance row) counts.
+  assert.equal(recon.lifetimeStats.totalOtHours, 4);
   assert.equal(recon.unpaid.unpaidMonths[0]?.loggedWorkingDays, 1);
 });
 

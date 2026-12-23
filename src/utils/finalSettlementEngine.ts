@@ -12,6 +12,7 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
+  DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
   belongsToOwner,
   calculateGrossFromGrade,
   calculateHourlyOtRate,
@@ -780,13 +781,29 @@ export function reconcileAppDataForSettlement(params: {
     }
   }
 
+  const attByDateAll = new Map<string, AttendanceRecord>();
+  for (const a of userAtt) {
+    if (a.date) attByDateAll.set(a.date, a);
+  }
+
   let otHoursTotal = 0;
   let otCombinedPay = 0;
   let snackCount = 0;
   let nightCount = 0;
+  const lifetimeUsedPayableByDate = new Map<string, number>();
   for (const o of userOt) {
+    const attForDate = attByDateAll.get(o.date);
+    if (attForDate?.status === 'absent') continue;
+
+    const rawHours = sanitizeNonNegativeNumber(o.hours, 0);
+    const usedSoFar = lifetimeUsedPayableByDate.get(o.date) ?? 0;
+    const remaining = Math.max(0, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS - usedSoFar);
+    const cappedHours = Math.min(remaining, rawHours);
+    lifetimeUsedPayableByDate.set(o.date, usedSoFar + cappedHours);
+
     const resolved = resolveOvertimeEntryPurePay({
-      hours: o.hours,
+      hours: cappedHours,
+      recordedHours: rawHours,
       hourlyOtRate,
       snackBill: o.snack_bill,
       nightBill: o.night_bill,
@@ -794,7 +811,7 @@ export function reconcileAppDataForSettlement(params: {
       snackRate,
       nightRate,
     });
-    otHoursTotal += resolved.hours;
+    otHoursTotal += rawHours;
     if (o.snack_bill) snackCount += 1;
     if (o.night_bill) nightCount += 1;
     otCombinedPay += resolved.combinedPay;
@@ -966,13 +983,23 @@ export function reconcileAppDataForSettlement(params: {
       payableDays = Math.min(30, Math.max(0, slip.present_days ?? 0));
     }
 
-    // Overtime hours + snack/night bills
+    // Overtime hours + snack/night bills (suppress absent days & enforce cumulative daily payable cap)
     let mOtHours = 0;
     let mSnackNightPay = 0;
     if (mOt.length > 0) {
+      const monthUsedPayableByDate = new Map<string, number>();
       for (const o of mOt) {
+        if (attByDate.get(o.date)?.status === 'absent') continue;
+
+        const rawHours = sanitizeNonNegativeNumber(o.hours, 0);
+        const usedSoFar = monthUsedPayableByDate.get(o.date) ?? 0;
+        const remaining = Math.max(0, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS - usedSoFar);
+        const cappedHours = Math.min(remaining, rawHours);
+        monthUsedPayableByDate.set(o.date, usedSoFar + cappedHours);
+
         const resolvedOt = resolveOvertimeEntryPurePay({
-          hours: o.hours,
+          hours: cappedHours,
+          recordedHours: rawHours,
           hourlyOtRate,
           snackBill: o.snack_bill,
           nightBill: o.night_bill,

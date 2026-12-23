@@ -29,7 +29,6 @@ import {
   groupOvertimeByDate,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyForDate,
-  isOvertimeOnlyDutyRecord,
   isValidIsoDateString,
 } from './fridayDutyEngine';
 
@@ -1704,6 +1703,7 @@ export function classifyCalendarDay(params: {
   isoDate: string;
   att?: AttendanceRecord | null;
   ot?: OvertimeRecord | null;
+  otEntries?: OvertimeRecord[] | null;
   hasLinkedAltHoliday?: boolean;
   leavesForDate?: LeaveRequest[];
   holidayEventsForDate?: HolidayEvent[];
@@ -1713,6 +1713,7 @@ export function classifyCalendarDay(params: {
     isoDate,
     att,
     ot,
+    otEntries,
     hasLinkedAltHoliday = false,
     leavesForDate = [],
     holidayEventsForDate = [],
@@ -1721,11 +1722,13 @@ export function classifyCalendarDay(params: {
 
   const activeHolidays = holidayEventsForDate.filter((h) => h.status !== 'cancelled');
   const activeLeaves = leavesForDate.filter((l) => ACTIVE_LEAVE_STATUSES.has(l.status));
+  const effectiveOtEntries =
+    otEntries && otEntries.length > 0 ? otEntries : ot ? [ot] : [];
 
   if (att && isGeneralDutyRecord(att)) return 'general_duty';
-  if (isOvertimeOnlyDutyRecord(ot, att)) return 'overtime_only_duty';
-  if (att?.status === 'present') return 'present';
   if (att?.status === 'absent') return 'absent';
+  if (isOvertimeOnlyDutyForDate(effectiveOtEntries, att)) return 'overtime_only_duty';
+  if (att?.status === 'present') return 'present';
   if (att?.status === 'friday_duty') return 'friday_duty_legacy';
   if (att?.status === 'holiday_duty') return 'holiday_duty_legacy';
 
@@ -1737,11 +1740,11 @@ export function classifyCalendarDay(params: {
   const altHolidayEvent = activeHolidays.find((h) => h.event_type === 'alternative_holiday');
   if (altHolidayEvent) return 'alternative_holiday';
 
-  const govtHoliday = activeHolidays.find((h) => h.event_type === 'government_holiday');
-  if (govtHoliday) return 'government_holiday';
-
   const festivalHoliday = activeHolidays.find((h) => h.event_type === 'festival_holiday');
   if (festivalHoliday) return 'festival_holiday';
+
+  const govtHoliday = activeHolidays.find((h) => h.event_type === 'government_holiday');
+  if (govtHoliday) return 'government_holiday';
 
   const factoryHoliday = activeHolidays.find((h) => h.event_type === 'factory_declared_holiday');
   if (factoryHoliday) return 'factory_declared_holiday';

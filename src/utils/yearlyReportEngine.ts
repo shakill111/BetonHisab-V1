@@ -96,6 +96,7 @@ export interface BuildYearlyReportParams {
   overtime: OvertimeRecord[];
   leaves?: LeaveRequest[];
   holidayEvents?: HolidayEvent[];
+  weeklyOffDay?: number;
   paySlips: PaySlip[];
   language: LanguagePref;
   labels?: {
@@ -119,6 +120,7 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
     overtime,
     leaves = [],
     holidayEvents = [],
+    weeklyOffDay,
     paySlips,
     language,
     labels = {
@@ -203,6 +205,7 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
         overtime,
         leaves,
         holidayEvents,
+        weeklyOffDay,
         manualTargetBonus: profile.target_bonus ?? 0,
       });
       const bonuses = round2(calc.attendanceBonus + calc.targetBonus + calc.festivalBonus);

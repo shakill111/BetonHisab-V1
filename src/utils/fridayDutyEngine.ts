@@ -136,9 +136,10 @@ export function isOvertimeOnlyDutyRecord(
   att?: AttendanceRecord | null
 ): boolean {
   if (!ot) return false;
-  if (att && att.status !== 'absent') return false;
+  // Any recorded attendance row (including absent) owns the day classification.
+  if (att) return false;
   if (ot.duty_type === 'overtime_duty') return true;
-  return !att && ot.hours > 0;
+  return ot.hours > 0;
 }
 
 export function parseHHMMToMinutes(timeStr: string | null | undefined): number | null {
@@ -183,6 +184,15 @@ export function calculateTimeRangeDuration(params: {
   }
 
   const rawMinutes = endMin - startMin;
+  if (rawMinutes <= 0) {
+    return {
+      hours: 0,
+      rawMinutes: 0,
+      netMinutes: 0,
+      spansMidnight: false,
+      isValid: false,
+    };
+  }
   const safeBreak = Math.max(0, Math.min(rawMinutes, Math.round(Number(params.breakMinutes) || 0)));
   const netMinutes = Math.max(0, rawMinutes - safeBreak);
   const hours = Math.min(16, roundHours(netMinutes / 60));
@@ -272,24 +282,33 @@ export function resolveAlternativeHolidayStatus(
 
 /**
  * Builds bidirectional lookup maps between General Duty work dates and their linked Alternative Holiday dates.
+ * Enforces owner isolation and deterministic attendance deduplication when `ownerUserId` is supplied,
+ * and surfaces duplicate alternative-holiday collisions in `conflicts` instead of silently hiding them.
  */
 export function buildAlternativeHolidayLinks(
   attendance: AttendanceRecord[],
-  todayIso: string = getTodayIsoDate()
+  todayIso: string = getTodayIsoDate(),
+  ownerUserId?: string | null
 ): {
   links: AlternativeHolidayLink[];
   byHolidayDate: Map<string, AlternativeHolidayLink>;
   byWorkDate: Map<string, AlternativeHolidayLink>;
+  conflicts: Array<{ holidayDate: string; existingWorkDate: string; conflictingWorkDate: string }>;
   scheduledCount: number;
   takenCount: number;
 } {
   const links: AlternativeHolidayLink[] = [];
   const byHolidayDate = new Map<string, AlternativeHolidayLink>();
   const byWorkDate = new Map<string, AlternativeHolidayLink>();
+  const conflicts: Array<{ holidayDate: string; existingWorkDate: string; conflictingWorkDate: string }> = [];
   let scheduledCount = 0;
   let takenCount = 0;
 
-  for (const att of attendance) {
+  const uniqueAtt = dedupeAttendanceByDate(attendance, {
+    ownerUserId: ownerUserId || undefined,
+  });
+
+  for (const att of uniqueAtt) {
     if (!isGeneralDutyRecord(att)) continue;
     const holidayDate = att.alternative_holiday_date;
     if (!isValidIsoDateString(holidayDate)) continue;
@@ -303,8 +322,18 @@ export function buildAlternativeHolidayLinks(
       sourceRecord: att,
     };
 
+    const existingForHoliday = byHolidayDate.get(holidayDate);
+    if (existingForHoliday && existingForHoliday.workDate !== att.date) {
+      conflicts.push({
+        holidayDate,
+        existingWorkDate: existingForHoliday.workDate,
+        conflictingWorkDate: att.date,
+      });
+    } else {
+      byHolidayDate.set(holidayDate, link);
+    }
+
     links.push(link);
-    byHolidayDate.set(holidayDate, link);
     byWorkDate.set(att.date, link);
 
     if (status === 'scheduled') {
@@ -318,6 +347,7 @@ export function buildAlternativeHolidayLinks(
     links,
     byHolidayDate,
     byWorkDate,
+    conflicts,
     scheduledCount,
     takenCount,
   };
@@ -331,8 +361,13 @@ export function validateGeneralDutyInput(params: {
   alternativeHolidayDate: string;
   attendance: AttendanceRecord[];
   overtime: OvertimeRecord[];
+  ownerUserId?: string | null;
 }): GeneralDutyValidationResult {
-  const { workDate, alternativeHolidayDate, attendance, overtime } = params;
+  const { workDate, alternativeHolidayDate, attendance, overtime, ownerUserId } = params;
+  const scopedAttendance = dedupeAttendanceByDate(attendance, {
+    ownerUserId: ownerUserId || undefined,
+  });
+  const scopedOvertime = dedupeOvertimeRecords(overtime, { ownerUserId });
   const errors: GeneralDutyValidationError[] = [];
 
   const trimmedAlt = (alternativeHolidayDate ?? '').trim();
@@ -345,7 +380,7 @@ export function validateGeneralDutyInput(params: {
   }
 
   const holidayConflictWith = trimmedAlt
-    ? attendance.find(
+    ? scopedAttendance.find(
         (a) =>
           a.date !== workDate &&
           isGeneralDutyRecord(a) &&
@@ -353,8 +388,8 @@ export function validateGeneralDutyInput(params: {
       ) ?? null
     : null;
 
-  const existingWorkAttendance = attendance.find((a) => a.date === workDate) ?? null;
-  const existingWorkOvertime = overtime.find((o) => o.date === workDate) ?? null;
+  const existingWorkAttendance = scopedAttendance.find((a) => a.date === workDate) ?? null;
+  const existingWorkOvertime = scopedOvertime.find((o) => o.date === workDate) ?? null;
 
   const requiresTypeSwitchConfirmation = Boolean(
     existingWorkOvertime?.duty_type === 'overtime_duty' ||
@@ -379,13 +414,20 @@ export function checkOvertimeDutyConflict(params: {
   workDate: string;
   attendance: AttendanceRecord[];
   overtime: OvertimeRecord[];
+  ownerUserId?: string | null;
 }): {
   existingAttendance: AttendanceRecord | null;
   existingOvertime: OvertimeRecord | null;
   hasExistingGeneralOrAttendance: boolean;
 } {
-  const existingAttendance = params.attendance.find((a) => a.date === params.workDate) ?? null;
-  const existingOvertime = params.overtime.find((o) => o.date === params.workDate) ?? null;
+  const scopedAttendance = dedupeAttendanceByDate(params.attendance, {
+    ownerUserId: params.ownerUserId || undefined,
+  });
+  const scopedOvertime = dedupeOvertimeRecords(params.overtime, {
+    ownerUserId: params.ownerUserId,
+  });
+  const existingAttendance = scopedAttendance.find((a) => a.date === params.workDate) ?? null;
+  const existingOvertime = scopedOvertime.find((o) => o.date === params.workDate) ?? null;
   return {
     existingAttendance,
     existingOvertime,
@@ -584,7 +626,7 @@ export function isOvertimeOnlyDutyForDate(
   att?: AttendanceRecord | null
 ): boolean {
   if (!otEntries || otEntries.length === 0) return false;
-  if (att && att.status !== 'absent') return false;
+  if (att) return false;
   return otEntries.some((entry) => isOvertimeOnlyDutyRecord(entry, att));
 }
 

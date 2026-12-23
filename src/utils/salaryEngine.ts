@@ -22,6 +22,7 @@ export interface SalaryEngineDataSources {
   overtime: OvertimeRecord[];
   leaves?: LeaveRequest[];
   holidayEvents?: HolidayEvent[];
+  weeklyOffDay?: number;
   manualTargetBonus?: number;
   advanceDeduction?: number;
   otherDeduction?: number;
@@ -68,6 +69,9 @@ export interface CalculatedMonthSalary {
   unpaidLeaveDays: number;
   unpaidLeaveDeduction: number;
   festivalHolidayDutyDays: number;
+  festivalHolidaySubstituteHolidaysEarned?: number;
+  festivalHolidayCompensatoryWageDays?: number;
+  festivalHolidayCompensatoryWageEstimate?: number;
   deductions: number;
   grossEarnings: number;
   netPay: number;
@@ -112,6 +116,7 @@ export function calculateMonthSalary(
     overtime,
     leaves,
     holidayEvents,
+    weeklyOffDay: sources.weeklyOffDay,
     salaryBaseMode: sources.salaryBaseMode ?? preset.salaryBaseMode,
     attendanceBonusMode: sources.attendanceBonusMode ?? preset.attendanceBonusMode,
     attendanceBonusMinPresentDays:
@@ -163,6 +168,9 @@ export function calculateMonthSalary(
     unpaidLeaveDays: core.unpaidLeaveDays,
     unpaidLeaveDeduction: core.unpaidLeaveDeduction,
     festivalHolidayDutyDays: core.festivalHolidayDutyDays,
+    festivalHolidaySubstituteHolidaysEarned: core.festivalHolidaySubstituteHolidaysEarned,
+    festivalHolidayCompensatoryWageDays: core.festivalHolidayCompensatoryWageDays,
+    festivalHolidayCompensatoryWageEstimate: core.festivalHolidayCompensatoryWageEstimate,
     deductions: core.totalDeductions,
     grossEarnings: core.grossEarnings,
     netPay: core.netPay,
@@ -194,6 +202,7 @@ export function buildPaySlipMonthSummaries(params: {
   overtime: OvertimeRecord[];
   leaves?: LeaveRequest[];
   holidayEvents?: HolidayEvent[];
+  weeklyOffDay?: number;
   paySlips: PaySlip[];
 }): PaySlipMonthSummary[] {
   const {
@@ -206,6 +215,7 @@ export function buildPaySlipMonthSummaries(params: {
     overtime,
     leaves = [],
     holidayEvents = [],
+    weeklyOffDay,
     paySlips,
   } = params;
 
@@ -264,6 +274,7 @@ export function buildPaySlipMonthSummaries(params: {
       overtime,
       leaves,
       holidayEvents,
+      weeklyOffDay,
       manualTargetBonus: profile.target_bonus ?? 0,
     });
 

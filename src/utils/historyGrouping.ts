@@ -1,14 +1,28 @@
-import type { AttendanceRecord, OvertimeRecord, WageGrade } from '../types/rmg';
+import type { AttendanceRecord, OvertimeRecord, WageGrade, WorkerProfile } from '../types/rmg';
 import {
+  DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
   calculateDailyEarningBreakdown,
+  calculateHourlyOtRate,
+  resolveAllowanceRates,
+  resolveOvertimeEntryPurePay,
+  roundCurrency,
+  sanitizeNonNegativeNumber,
   type DailyEarningBreakdown,
 } from './calculations';
-import { isGeneralDutyRecord, isOvertimeOnlyDutyRecord } from './fridayDutyEngine';
+import {
+  dedupeAttendanceByDate,
+  groupOvertimeByDate,
+  isGeneralDutyRecord,
+  isOvertimeOnlyDutyForDate,
+} from './fridayDutyEngine';
 
 export interface UnifiedDayLog {
   date: string;
   att?: AttendanceRecord;
   ot?: OvertimeRecord;
+  otEntries?: OvertimeRecord[];
+  recordedOtHours?: number;
+  payableOtHours?: number;
   breakdown: DailyEarningBreakdown;
 }
 
@@ -26,20 +40,39 @@ export function buildMonthlyGroupedHistory(params: {
   attendance: AttendanceRecord[];
   overtime: OvertimeRecord[];
   grade: WageGrade;
+  ownerUserId?: string | null;
+  profile?: Pick<
+    WorkerProfile,
+    'custom_ot_rate' | 'snack_bill_rate' | 'night_bill_rate' | 'dearness_allowance'
+  > | null;
+  maxPayableDailyOtHours?: number | null;
 }): MonthLogGroup[] {
-  const { attendance, overtime, grade } = params;
+  const {
+    attendance,
+    overtime,
+    grade,
+    ownerUserId,
+    profile,
+    maxPayableDailyOtHours = DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
+  } = params;
 
+  const uniqueAttendance = dedupeAttendanceByDate(attendance, {
+    ownerUserId: ownerUserId || undefined,
+  });
   const attMap = new Map<string, AttendanceRecord>();
-  for (const a of attendance) {
+  for (const a of uniqueAttendance) {
     if (a.date) attMap.set(a.date, a);
   }
 
-  const otMap = new Map<string, OvertimeRecord>();
-  for (const o of overtime) {
-    if (o.date) otMap.set(o.date, o);
-  }
+  const otGrouped = groupOvertimeByDate(overtime, { ownerUserId });
+  const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
+  const hourlyOtRate = calculateHourlyOtRate(
+    grade.basic_wage,
+    profile?.custom_ot_rate,
+    dearnessAllowance
+  );
 
-  const allDates = Array.from(new Set([...attMap.keys(), ...otMap.keys()])).sort((a, b) =>
+  const allDates = Array.from(new Set([...attMap.keys(), ...otGrouped.keys()])).sort((a, b) =>
     b.localeCompare(a)
   );
 
@@ -48,15 +81,71 @@ export function buildMonthlyGroupedHistory(params: {
   for (const date of allDates) {
     const monthYear = date.slice(0, 7);
     const att = attMap.get(date);
-    const ot = otMap.get(date);
+    const otEntries = otGrouped.get(date) ?? [];
+    const isAbsentDay = att?.status === 'absent';
+
+    let recordedOtHours = 0;
+    let payableOtHours = 0;
+    let totalOtEarned = 0;
+    let anySnack = false;
+    let anyNight = false;
+    let usedPayableHours = 0;
+
+    if (!isAbsentDay) {
+      for (const entry of otEntries) {
+        const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
+        let cappedHours = rawHours;
+        if (typeof maxPayableDailyOtHours === 'number' && Number.isFinite(maxPayableDailyOtHours)) {
+          const dailyLimit = Math.max(0, maxPayableDailyOtHours);
+          const remaining = Math.max(0, dailyLimit - usedPayableHours);
+          cappedHours = Math.min(remaining, rawHours);
+          usedPayableHours += cappedHours;
+        }
+        recordedOtHours += rawHours;
+        payableOtHours += cappedHours;
+        if (entry.snack_bill) anySnack = true;
+        if (entry.night_bill) anyNight = true;
+
+        const resolved = resolveOvertimeEntryPurePay({
+          hours: cappedHours,
+          recordedHours: rawHours,
+          hourlyOtRate,
+          snackBill: entry.snack_bill,
+          nightBill: entry.night_bill,
+          storedCalculatedAmount: entry.calculated_amount,
+          snackRate,
+          nightRate,
+        });
+        totalOtEarned += resolved.combinedPay;
+      }
+    }
+
+    recordedOtHours = roundCurrency(recordedOtHours);
+    payableOtHours = roundCurrency(payableOtHours);
+    totalOtEarned = roundCurrency(totalOtEarned);
+
+    const primaryOt: OvertimeRecord | undefined =
+      otEntries.length === 0
+        ? undefined
+        : otEntries.length === 1
+          ? otEntries[0]
+          : {
+              ...otEntries[0],
+              hours: recordedOtHours,
+              snack_bill: anySnack,
+              night_bill: anyNight,
+              calculated_amount: totalOtEarned,
+            };
+
     const breakdown = calculateDailyEarningBreakdown({
       status: att?.status,
       isHolidayAdjustment: att?.is_holiday_adjustment ?? false,
       dutyType: att?.duty_type,
       alternativeHolidayDate: att?.alternative_holiday_date,
-      overtimeDutyType: ot?.duty_type,
+      overtimeDutyType: primaryOt?.duty_type,
       grade,
-      otEarned: ot?.calculated_amount ?? 0,
+      dearnessAllowance,
+      otEarned: isAbsentDay ? 0 : totalOtEarned,
     });
 
     let group = groupMap.get(monthYear);
@@ -73,9 +162,17 @@ export function buildMonthlyGroupedHistory(params: {
       groupMap.set(monthYear, group);
     }
 
-    group.logs.push({ date, att, ot, breakdown });
-    group.totalOtHours = Number((group.totalOtHours + (ot?.hours ?? 0)).toFixed(1));
-    group.totalEarned = Number((group.totalEarned + breakdown.total).toFixed(2));
+    group.logs.push({
+      date,
+      att,
+      ot: primaryOt,
+      otEntries,
+      recordedOtHours,
+      payableOtHours,
+      breakdown,
+    });
+    group.totalOtHours = roundCurrency(group.totalOtHours + recordedOtHours);
+    group.totalEarned = roundCurrency(group.totalEarned + breakdown.total);
     if (
       att &&
       (att.status === 'present' ||
@@ -87,7 +184,7 @@ export function buildMonthlyGroupedHistory(params: {
     if (isGeneralDutyRecord(att)) {
       group.generalDutyCount += 1;
     }
-    if (isOvertimeOnlyDutyRecord(ot, att)) {
+    if (isOvertimeOnlyDutyForDate(otEntries, att)) {
       group.fridayOvertimeOnlyCount += 1;
     }
   }

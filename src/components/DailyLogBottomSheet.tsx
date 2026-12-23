@@ -51,6 +51,8 @@ import {
   calculateGeneralDutyOtFromTimeRange,
   calculateTimeRangeDuration,
   checkOvertimeDutyConflict,
+  dedupeAttendanceByDate,
+  groupOvertimeByDate,
   isGeneralDutyRecord,
   isOvertimeOnlyDutyRecord,
   isWeeklyOffDate,
@@ -233,6 +235,7 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
 }) => {
   const { t } = useTranslation();
   const {
+    user,
     language,
     activeGrade,
     profile,
@@ -243,6 +246,7 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
     upsertOvertimeOnly,
     deleteDayLog,
   } = useApp();
+  const ownerUserId = user?.id ?? profile.id;
 
   const overlayHistory = useOverlayHistory();
   const fallbackId = useId();
@@ -286,8 +290,15 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
 
   const hydrateForDate = useCallback(
     (nextDate: string, modeStep: 1 | 2, wantInitialOt?: boolean) => {
-      const existingAtt = attendance.find((a) => a.date === nextDate);
-      const existingOt = overtime.find((o) => o.date === nextDate);
+      const existingAtt = dedupeAttendanceByDate(
+        attendance.filter((a) => a.date === nextDate),
+        { ownerUserId }
+      )[0];
+      const existingOt =
+        groupOvertimeByDate(
+          overtime.filter((o) => o.date === nextDate),
+          { ownerUserId }
+        ).get(nextDate)?.[0];
       const weeklyOff = isWeeklyOffDate(nextDate, leavePolicy.weekly_off_day);
       const shouldExpandFriday = resolveInitialFridayMenuExpanded({
         isoDate: nextDate,
@@ -398,7 +409,7 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
         setNightBill(false);
       }
     },
-    [attendance, entrySource, overtime]
+    [attendance, entrySource, leavePolicy.weekly_off_day, overtime, ownerUserId]
   );
 
   // Sync modal state only on open transition or targetDate change while open
@@ -474,18 +485,26 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
     [date, leavePolicy.weekly_off_day]
   );
   const existingAttForDate = useMemo(
-    () => attendance.find((a) => a.date === date) ?? null,
-    [attendance, date]
+    () =>
+      dedupeAttendanceByDate(
+        attendance.filter((a) => a.date === date),
+        { ownerUserId }
+      )[0] ?? null,
+    [attendance, date, ownerUserId]
   );
   const existingOtForDate = useMemo(
-    () => overtime.find((o) => o.date === date) ?? null,
-    [overtime, date]
+    () =>
+      groupOvertimeByDate(
+        overtime.filter((o) => o.date === date),
+        { ownerUserId }
+      ).get(date)?.[0] ?? null,
+    [overtime, date, ownerUserId]
   );
   const hasAnyExistingLog = Boolean(existingAttForDate || existingOtForDate);
 
   const altHolidayLinks = useMemo(
-    () => buildAlternativeHolidayLinks(attendance, todayIso),
-    [attendance, todayIso]
+    () => buildAlternativeHolidayLinks(attendance, todayIso, ownerUserId),
+    [attendance, ownerUserId, todayIso]
   );
   const linkedFromGeneralDuty = altHolidayLinks.byHolidayDate.get(date);
 
@@ -542,8 +561,9 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
         alternativeHolidayDate: altHolidayDate,
         attendance,
         overtime,
+        ownerUserId,
       }),
-    [altHolidayDate, attendance, date, overtime]
+    [altHolidayDate, attendance, date, overtime, ownerUserId]
   );
 
   const overtimeDutyConflict = useMemo(
@@ -552,8 +572,9 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
         workDate: date,
         attendance,
         overtime,
+        ownerUserId,
       }),
-    [attendance, date, overtime]
+    [attendance, date, overtime, ownerUserId]
   );
 
   const hourlyRate = calculateHourlyOtRate(
@@ -940,7 +961,7 @@ export const DailyLogBottomSheet: React.FC<DailyLogBottomSheetProps> = ({
         status: activeChoiceMeta.status,
         note: note.trim(),
         isHolidayAdjustment: activeChoiceMeta.isHolidayAdjustment,
-        dutyType: 'normal',
+        dutyType: activeChoiceMeta.status === 'holiday_duty' ? 'holiday_duty' : 'normal',
         alternativeHolidayDate: null,
         holidayReason: '',
         otHours: isAbsentMode || !hasOt ? 0 : computedOtHours,

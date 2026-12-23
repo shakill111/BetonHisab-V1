@@ -32,6 +32,7 @@ export const SalaryPage: React.FC = () => {
     overtime,
     leaves,
     holidayEvents,
+    leavePolicy,
     paySlips,
     savePaySlip,
   } = useApp();
@@ -156,6 +157,7 @@ export const SalaryPage: React.FC = () => {
       overtime,
       leaves,
       holidayEvents,
+      weeklyOffDay: leavePolicy.weekly_off_day,
       paySlips,
     });
   }, [
@@ -164,6 +166,7 @@ export const SalaryPage: React.FC = () => {
     attendance,
     currentMonthYear,
     holidayEvents,
+    leavePolicy.weekly_off_day,
     leaves,
     overtime,
     paySlips,
@@ -228,6 +231,7 @@ export const SalaryPage: React.FC = () => {
       overtime,
       leaves,
       holidayEvents,
+      weeklyOffDay: leavePolicy.weekly_off_day,
       manualTargetBonus: Math.max(0, Number(targetBonusInput) || 0),
       advanceDeduction: Math.max(0, Number(advanceInput) || 0),
       otherDeduction: Math.max(0, Number(otherDeductionInput) || 0),
@@ -274,6 +278,7 @@ export const SalaryPage: React.FC = () => {
     gradeName,
     holidayEvents,
     includeFestivalBonus,
+    leavePolicy.weekly_off_day,
     leaves,
     otherDeductionInput,
     overtime,

@@ -26,8 +26,14 @@ import { SkeletonLoader } from '../components/SkeletonLoader';
 import { useApp } from '../context/AppContext';
 import type { AttendanceRecord, OvertimeRecord } from '../types/rmg';
 import {
+  DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
   calculateDailyEarningBreakdown,
+  calculateHourlyOtRate,
   calculateMonthlyPayroll,
+  resolveAllowanceRates,
+  resolveOvertimeEntryPurePay,
+  roundCurrency,
+  sanitizeNonNegativeNumber,
 } from '../utils/calculations';
 import {
   formatClockTimeDisplay,
@@ -46,7 +52,10 @@ import {
   buildAlternativeHolidayLinks,
   buildApprovedLeaveDateSet,
   calculateGeneralDutyOtFromTimeRange,
+  dedupeAttendanceByDate,
+  groupOvertimeByDate,
   isGeneralDutyRecord,
+  isOvertimeOnlyDutyForDate,
   isOvertimeOnlyDutyRecord,
   isWeeklyOffDate,
 } from '../utils/fridayDutyEngine';
@@ -199,14 +208,64 @@ export const HistoryPage: React.FC = () => {
   );
 
   const monthRecords = useMemo(() => {
-    const attMap = new Map(
-      ownedAttendance.filter((a) => a.date.startsWith(monthYear)).map((a) => [a.date, a])
+    const uniqueAtt = dedupeAttendanceByDate(
+      ownedAttendance.filter((a) => a.date.startsWith(monthYear)),
+      { ownerUserId }
     );
-    const otMap = new Map(
-      ownedOvertime.filter((o) => o.date.startsWith(monthYear)).map((o) => [o.date, o])
+    const attMap = new Map(uniqueAtt.map((a) => [a.date, a]));
+    const otGrouped = groupOvertimeByDate(
+      ownedOvertime.filter((o) => o.date.startsWith(monthYear)),
+      { ownerUserId }
     );
-    return { attMap, otMap };
-  }, [ownedAttendance, ownedOvertime, monthYear]);
+    const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
+    const hourlyOtRate = calculateHourlyOtRate(
+      activeGrade.basic_wage,
+      profile.custom_ot_rate,
+      dearnessAllowance
+    );
+    const otMap = new Map<string, OvertimeRecord>();
+    for (const [date, entries] of otGrouped.entries()) {
+      if (entries.length === 1) {
+        otMap.set(date, entries[0]);
+      } else if (entries.length > 1) {
+        let recordedHours = 0;
+        let usedPayableHours = 0;
+        let combinedPay = 0;
+        let anySnack = false;
+        let anyNight = false;
+        const isAbsent = attMap.get(date)?.status === 'absent';
+        for (const entry of entries) {
+          const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
+          const remaining = Math.max(0, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS - usedPayableHours);
+          const cappedHours = isAbsent ? 0 : Math.min(remaining, rawHours);
+          usedPayableHours += cappedHours;
+          recordedHours += rawHours;
+          if (entry.snack_bill) anySnack = true;
+          if (entry.night_bill) anyNight = true;
+          if (!isAbsent) {
+            combinedPay += resolveOvertimeEntryPurePay({
+              hours: cappedHours,
+              recordedHours: rawHours,
+              hourlyOtRate,
+              snackBill: entry.snack_bill,
+              nightBill: entry.night_bill,
+              storedCalculatedAmount: entry.calculated_amount,
+              snackRate,
+              nightRate,
+            }).combinedPay;
+          }
+        }
+        otMap.set(date, {
+          ...entries[0],
+          hours: roundCurrency(recordedHours),
+          snack_bill: anySnack,
+          night_bill: anyNight,
+          calculated_amount: roundCurrency(combinedPay),
+        });
+      }
+    }
+    return { attMap, otMap, otGrouped };
+  }, [activeGrade.basic_wage, monthYear, ownedAttendance, ownedOvertime, ownerUserId, profile]);
 
   const payroll = useMemo(() => {
     return calculateMonthlyPayroll({
@@ -240,8 +299,10 @@ export const HistoryPage: React.FC = () => {
         attendance: ownedAttendance,
         overtime: ownedOvertime,
         grade: activeGrade,
+        ownerUserId,
+        profile,
       }),
-    [activeGrade, ownedAttendance, ownedOvertime]
+    [activeGrade, ownedAttendance, ownedOvertime, ownerUserId, profile]
   );
 
   const totalLoggedDaysCount = useMemo(
@@ -250,8 +311,8 @@ export const HistoryPage: React.FC = () => {
   );
 
   const altHolidayLinks = useMemo(
-    () => buildAlternativeHolidayLinks(ownedAttendance, today),
-    [ownedAttendance, today]
+    () => buildAlternativeHolidayLinks(ownedAttendance, today, ownerUserId),
+    [ownedAttendance, ownerUserId, today]
   );
 
   const approvedLeaveDates = useMemo(
@@ -271,8 +332,60 @@ export const HistoryPage: React.FC = () => {
 
   const inspectedSummary = useMemo(() => {
     if (!inspectedDate) return null;
-    const att = ownedAttendance.find((a) => a.date === inspectedDate);
-    const ot = ownedOvertime.find((o) => o.date === inspectedDate);
+    const att = dedupeAttendanceByDate(
+      ownedAttendance.filter((a) => a.date === inspectedDate),
+      { ownerUserId }
+    )[0];
+    const otEntries =
+      groupOvertimeByDate(
+        ownedOvertime.filter((o) => o.date === inspectedDate),
+        { ownerUserId }
+      ).get(inspectedDate) ?? [];
+    const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
+    const hourlyOtRate = calculateHourlyOtRate(
+      activeGrade.basic_wage,
+      profile.custom_ot_rate,
+      dearnessAllowance
+    );
+    const isAbsentDay = att?.status === 'absent';
+    let recordedOtHours = 0;
+    let usedPayableHours = 0;
+    let totalOtEarned = 0;
+    let anySnack = false;
+    let anyNight = false;
+    if (!isAbsentDay) {
+      for (const entry of otEntries) {
+        const rawHours = sanitizeNonNegativeNumber(entry.hours, 0);
+        const remaining = Math.max(0, DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS - usedPayableHours);
+        const cappedHours = Math.min(remaining, rawHours);
+        usedPayableHours += cappedHours;
+        recordedOtHours += rawHours;
+        if (entry.snack_bill) anySnack = true;
+        if (entry.night_bill) anyNight = true;
+        totalOtEarned += resolveOvertimeEntryPurePay({
+          hours: cappedHours,
+          recordedHours: rawHours,
+          hourlyOtRate,
+          snackBill: entry.snack_bill,
+          nightBill: entry.night_bill,
+          storedCalculatedAmount: entry.calculated_amount,
+          snackRate,
+          nightRate,
+        }).combinedPay;
+      }
+    }
+    const ot: OvertimeRecord | undefined =
+      otEntries.length === 0
+        ? undefined
+        : otEntries.length === 1
+          ? otEntries[0]
+          : {
+              ...otEntries[0],
+              hours: roundCurrency(recordedOtHours),
+              snack_bill: anySnack,
+              night_bill: anyNight,
+              calculated_amount: roundCurrency(totalOtEarned),
+            };
     const breakdown = calculateDailyEarningBreakdown({
       status: att?.status,
       dutyType: att?.duty_type,
@@ -280,7 +393,8 @@ export const HistoryPage: React.FC = () => {
       overtimeDutyType: ot?.duty_type,
       isHolidayAdjustment: att?.is_holiday_adjustment ?? false,
       grade: activeGrade,
-      otEarned: ot?.calculated_amount ?? 0,
+      dearnessAllowance,
+      otEarned: isAbsentDay ? 0 : roundCurrency(totalOtEarned),
     });
     const linkedHoliday = altHolidayLinks.byWorkDate.get(inspectedDate) ?? null;
     const linkedWork = altHolidayLinks.byHolidayDate.get(inspectedDate) ?? null;
@@ -291,6 +405,7 @@ export const HistoryPage: React.FC = () => {
       isoDate: inspectedDate,
       att,
       ot,
+      otEntries,
       hasLinkedAltHoliday: Boolean(linkedWork),
       leavesForDate: dayLeaves,
       holidayEventsForDate: dayHolidays,
@@ -318,6 +433,8 @@ export const HistoryPage: React.FC = () => {
     leavesByDate,
     ownedAttendance,
     ownedOvertime,
+    ownerUserId,
+    profile,
   ]);
 
   const cancelHold = useCallback(() => {
@@ -1186,12 +1303,13 @@ export const HistoryPage: React.FC = () => {
             const dayNum = Number(isoDate.slice(-2));
             const att = monthRecords.attMap.get(isoDate);
             const ot = monthRecords.otMap.get(isoDate);
-            const otHours = ot?.hours ?? 0;
+            const otEntries = monthRecords.otGrouped.get(isoDate) ?? [];
+            const otHours = att?.status === 'absent' ? 0 : (ot?.hours ?? 0);
             const isIntenseFireOt = otHours > 5;
             const isFireOt = otHours === 5;
             const hasFireOt = isIntenseFireOt || isFireOt;
             const isGeneralDuty = isGeneralDutyRecord(att);
-            const isOtOnly = isOvertimeOnlyDutyRecord(ot, att);
+            const isOtOnly = isOvertimeOnlyDutyForDate(otEntries, att);
             const linkedAltHoliday = altHolidayLinks.byHolidayDate.get(isoDate);
             const dayLeaves = leavesByDate.get(isoDate) ?? [];
             const dayHolidays = holidayEventsByDate.get(isoDate) ?? [];
@@ -1201,6 +1319,7 @@ export const HistoryPage: React.FC = () => {
               isoDate,
               att,
               ot,
+              otEntries,
               hasLinkedAltHoliday: Boolean(linkedAltHoliday),
               leavesForDate: dayLeaves,
               holidayEventsForDate: dayHolidays,
