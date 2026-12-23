@@ -9,6 +9,7 @@ import { PaySlipView, type PaySlipDisplayData } from '../components/PaySlipView'
 import { SkeletonLoader } from '../components/SkeletonLoader';
 import { useApp } from '../context/AppContext';
 import { resolveDesignationLabel } from '../data/rmgReference';
+import { roundCurrency } from '../utils/calculations';
 import { buildPaySlipMonthSummaries, calculateMonthSalary } from '../utils/salaryEngine';
 import {
   formatCurrencyBDT,
@@ -152,6 +153,8 @@ export const SalaryPage: React.FC = () => {
       grade: activeGrade,
       attendance,
       overtime,
+      leaves,
+      holidayEvents,
       paySlips,
     });
   }, [
@@ -159,6 +162,8 @@ export const SalaryPage: React.FC = () => {
     activeUserId,
     attendance,
     currentMonthYear,
+    holidayEvents,
+    leaves,
     overtime,
     paySlips,
     profile,
@@ -241,6 +246,7 @@ export const SalaryPage: React.FC = () => {
       otHours: calc.otHours,
       otAmount: calc.otAmount,
       allowances: calc.allowances,
+      holidayDutyBonus: calc.holidayDutyBonus ?? 0,
       attendanceBonus: calc.attendanceBonus,
       targetBonus: calc.targetBonus,
       festivalBonus: calc.festivalBonus,
@@ -264,7 +270,9 @@ export const SalaryPage: React.FC = () => {
     currentMonthYear,
     designationLabel,
     gradeName,
+    holidayEvents,
     includeFestivalBonus,
+    leaves,
     otherDeductionInput,
     overtime,
     profile,
@@ -278,7 +286,7 @@ export const SalaryPage: React.FC = () => {
       month_year: activeSlipData.monthYear,
       basic_salary: activeSlipData.baseSalary,
       ot_amount: activeSlipData.otAmount,
-      allowances: activeSlipData.allowances,
+      allowances: roundCurrency(activeSlipData.allowances + (activeSlipData.holidayDutyBonus ?? 0)),
       festival_bonus: activeSlipData.festivalBonus,
       attendance_bonus: activeSlipData.attendanceBonus,
       target_bonus: activeSlipData.targetBonus,

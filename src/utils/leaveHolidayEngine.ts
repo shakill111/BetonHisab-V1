@@ -433,13 +433,13 @@ export function resolveEffectiveLeaveRules(params: {
         policy.earned_leave_max_cap > 0
           ? policy.earned_leave_max_cap
           : getDefaultEarnedLeaveCapForEstablishment(policy.establishment_type);
-    } else if (rule.leave_type === 'maternity' && year >= 2026) {
+    } else if (rule.leave_type === 'maternity' && compareIsoDates(refDate, '2025-11-17') >= 0) {
       if (policy.maternity_entitlement_days > 0) {
         rule.annual_entitlement = policy.maternity_entitlement_days;
         rule.accrual_rate = policy.maternity_entitlement_days;
         rule.max_accumulation = policy.maternity_entitlement_days;
       }
-    } else if (rule.leave_type === 'festival_holiday' && year >= 2026) {
+    } else if (rule.leave_type === 'festival_holiday' && compareIsoDates(refDate, '2025-11-17') >= 0) {
       if (policy.festival_holiday_entitlement_days > 0) {
         rule.annual_entitlement = policy.festival_holiday_entitlement_days;
         rule.accrual_rate = policy.festival_holiday_entitlement_days;
@@ -588,11 +588,10 @@ export function countEligibleWorkedDaysForEarnedLeave(params: {
       continue;
     }
 
-    // Regular present day — exclude if it's purely a non-worked weekly off/holiday placeholder
+    // Regular present day — exclude if it falls on a weekly off or non-working holiday placeholder
+    // (actual work on weekly off / holiday is handled above via General Duty or legacy friday_duty / holiday_duty).
     if (att.status === 'present') {
-      // An explicit 'present' log on a non-weekly-off / non-holiday date is eligible;
-      // on a weekly off or holiday, it only counts if the worker explicitly worked (not marked as off).
-      if (!isConfiguredWeeklyOffDate(att.date, weeklyOffDay) || !nonWorkingHolidayDates.has(att.date)) {
+      if (!isConfiguredWeeklyOffDate(att.date, weeklyOffDay) && !nonWorkingHolidayDates.has(att.date)) {
         eligibleDates.add(att.date);
       }
     }
@@ -644,7 +643,7 @@ export function calculateAuthoritativeEarnedLeave(params: {
   const safeCap = Math.max(1, Number.isFinite(params.maxAccumulationCap) ? params.maxAccumulationCap : 40);
   const minServiceMonths = Math.max(0, params.minServiceMonths ?? 12);
 
-  let serviceMonths = minServiceMonths;
+  let serviceMonths = 0;
   if (params.joinDate && isValidIsoDateString(params.joinDate) && isValidIsoDateString(params.asOfDate)) {
     const tenure = calculateServiceTenure(params.joinDate, params.asOfDate);
     serviceMonths = tenure.isValid ? tenure.years * 12 + tenure.months : 0;

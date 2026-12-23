@@ -9,11 +9,12 @@ import type {
   WorkerProfile,
 } from '../types/rmg';
 import {
-  DEFAULT_NIGHT_BILL_BDT,
-  DEFAULT_SNACK_BILL_BDT,
   calculateGrossFromGrade,
   calculateHourlyOtRate,
+  resolveAllowanceRates,
+  resolveOvertimeEntryPurePay,
   roundCurrency,
+  sanitizeNonNegativeNumber,
 } from './calculations';
 import {
   calculateServiceTenure,
@@ -61,7 +62,7 @@ export const EXTENDED_EARNED_LEAVE_CAP_DAYS = 60; // BLA Sec. 117(5)(b) / commer
 export const MAX_EARNED_LEAVE_ACCUMULATION_DAYS = EXTENDED_EARNED_LEAVE_CAP_DAYS; // backward-compatible alias
 
 export function getDefaultEarnedLeaveDivisor(): EarnedLeaveDivisor {
-  return 14; // Bangladesh Labour (Amendment) Ordinance 2025 / Act 2026 factory rule
+  return 18; // Statutory Bangladesh Labour Act Sec. 117 factory rule (1:18; 1:14 remains selectable)
 }
 
 export function getDefaultEarnedLeaveCap(): EarnedLeaveMaxCap {
@@ -88,8 +89,8 @@ export interface EarnedLeaveCalcResult {
 
 /**
  * Calculates Earned (Annual) Leave days from present workdays under Bangladesh Labour Act Sec. 117:
- * - 2025/2026 Amended Factory rule: 1 day per 14 days worked
- * - Pre-2026 / Commercial establishment rule: 1 day per 18 days worked
+ * - Statutory factory adult worker rule: 1 day per 18 days worked (Sec. 117(1))
+ * - Optional policy override: 1 day per 14 days worked (selectable, pending confirmed Gazette enactment)
  * - Statutory accumulation cap under Sec. 117(5): 40 days (Factory) or 60 days (Commercial / Refused Leave Sec. 117(7))
  */
 export function calculateEarnedLeaveFromAttendance(
@@ -189,6 +190,8 @@ export interface FinalSettlementResult {
   otherDeduction: number;
   totalEarnings: number;
   totalDeductions: number;
+  rawNetSettlement: number;
+  deductionsExceedEarnings: boolean;
   netSettlement: number;
   paymentDeadlineWorkingDays: number;
   wagesPaymentDeadlineWorkingDays: number;
@@ -388,7 +391,9 @@ export function calculateFinalSettlement(input: FinalSettlementInput): FinalSett
   const totalDeductions = roundCurrency(
     safeAdvance + safeOtherDeduction + resignationNoticeDeduction
   );
-  const netSettlement = roundCurrency(Math.max(0, totalEarnings - totalDeductions));
+  const rawNetSettlement = roundCurrency(totalEarnings - totalDeductions);
+  const deductionsExceedEarnings = rawNetSettlement < 0;
+  const netSettlement = roundCurrency(Math.max(0, rawNetSettlement));
 
   return {
     isValidRange,
@@ -423,6 +428,8 @@ export function calculateFinalSettlement(input: FinalSettlementInput): FinalSett
     otherDeduction: roundCurrency(safeOtherDeduction),
     totalEarnings,
     totalDeductions,
+    rawNetSettlement,
+    deductionsExceedEarnings,
     netSettlement,
     paymentDeadlineWorkingDays: 30, // BLA Sec. 30 & Sec. 123(2) final F&F settlement & exit wages ceiling
     wagesPaymentDeadlineWorkingDays: 30, // BLA Sec. 123(2) post-termination unpaid wages ceiling (Sec. 123(1) is 7d for regular cycles)
@@ -596,25 +603,13 @@ export function reconcileAppDataForSettlement(params: {
   const isValidRange = tenure.isValid;
 
   const basicWage = Math.max(0, roundCurrency(grade.basic_wage));
-  const dearnessAllowance = Math.max(0, roundCurrency(profile.dearness_allowance ?? 0));
+  const { snackRate, nightRate, dearnessAllowance } = resolveAllowanceRates(profile);
   const gradeGross = calculateGrossFromGrade(grade);
   const grossSalary =
     typeof profile.base_salary === 'number' && profile.base_salary > 0
       ? roundCurrency(profile.base_salary)
       : gradeGross;
   const hourlyOtRate = calculateHourlyOtRate(basicWage, profile.custom_ot_rate, dearnessAllowance);
-  const snackRate =
-    typeof profile.snack_bill_rate === 'number' &&
-    Number.isFinite(profile.snack_bill_rate) &&
-    profile.snack_bill_rate >= 0
-      ? profile.snack_bill_rate
-      : DEFAULT_SNACK_BILL_BDT;
-  const nightRate =
-    typeof profile.night_bill_rate === 'number' &&
-    Number.isFinite(profile.night_bill_rate) &&
-    profile.night_bill_rate >= 0
-      ? profile.night_bill_rate
-      : DEFAULT_NIGHT_BILL_BDT;
 
   const inRange = (isoDate: string): boolean => {
     if (!parseIsoDateParts(isoDate)) return false;
@@ -692,31 +687,19 @@ export function reconcileAppDataForSettlement(params: {
   let snackCount = 0;
   let nightCount = 0;
   for (const o of userOt) {
-    const hrs = Math.max(0, Number(o.hours) || 0);
-    otHoursTotal += hrs;
-    const rowSnack = o.snack_bill ? snackRate : 0;
-    const rowNight = o.night_bill ? nightRate : 0;
-    const rowAllowances = rowSnack + rowNight;
+    const resolved = resolveOvertimeEntryPurePay({
+      hours: o.hours,
+      hourlyOtRate,
+      snackBill: o.snack_bill,
+      nightBill: o.night_bill,
+      storedCalculatedAmount: o.calculated_amount,
+      snackRate,
+      nightRate,
+    });
+    otHoursTotal += resolved.hours;
     if (o.snack_bill) snackCount += 1;
     if (o.night_bill) nightCount += 1;
-
-    const storedAmount = Math.max(0, Number(o.calculated_amount) || 0);
-    const expectedPureOt = roundCurrency(hrs * hourlyOtRate);
-    let pureOtPay = expectedPureOt;
-
-    // Preserve historical OT calculated_amount when available; strip embedded snack/night allowances to avoid double-counting
-    if (storedAmount > 0) {
-      if (
-        rowAllowances > 0 &&
-        Math.abs(storedAmount - (expectedPureOt + rowAllowances)) < 1.5
-      ) {
-        pureOtPay = Math.max(0, roundCurrency(storedAmount - rowAllowances));
-      } else {
-        pureOtPay = storedAmount;
-      }
-    }
-
-    otCombinedPay += roundCurrency(pureOtPay + rowAllowances);
+    otCombinedPay += resolved.combinedPay;
   }
 
   const lifetimeStats = {
@@ -807,8 +790,15 @@ export function reconcileAppDataForSettlement(params: {
     }
 
     const absentDays = mAtt.filter((a) => a.status === 'absent').length;
+    const otByDateMonth = new Map<string, OvertimeRecord>();
+    for (const o of mOt) {
+      if (o.date) otByDateMonth.set(o.date, o);
+    }
     const loggedWorkingDays = mAtt.filter(
-      (a) => a.status !== 'absent' && !a.is_holiday_adjustment
+      (a) =>
+        a.status !== 'absent' &&
+        !a.is_holiday_adjustment &&
+        !isOvertimeOnlyDutyRecord(otByDateMonth.get(a.date), a)
     ).length;
 
     let paidApprovedLeaveDays = 0;
@@ -856,7 +846,7 @@ export function reconcileAppDataForSettlement(params: {
     let mSnackNightPay = 0;
     if (mOt.length > 0) {
       for (const o of mOt) {
-        mOtHours += Math.max(0, Number(o.hours) || 0);
+        mOtHours += sanitizeNonNegativeNumber(o.hours, 0);
         if (o.snack_bill) mSnackNightPay += snackRate;
         if (o.night_bill) mSnackNightPay += nightRate;
       }

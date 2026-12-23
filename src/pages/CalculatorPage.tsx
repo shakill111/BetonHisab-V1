@@ -25,7 +25,7 @@ import {
   getGradesForSchedule,
   isCustomGradeId,
 } from '../data/rmgReference';
-import type { AttendanceStatus } from '../types/rmg';
+import type { AttendanceStatus, WageScheduleId } from '../types/rmg';
 import { classifySupabaseError } from '../utils/supabaseMutationHelpers';
 import {
   DEFAULT_NIGHT_BILL_BDT,
@@ -36,6 +36,7 @@ import {
   calculateHourlyOtRate,
   getSmartAllowancesForOt,
   roundCurrency,
+  sanitizeNonNegativeNumber,
 } from '../utils/calculations';
 import {
   formatCurrencyBDT,
@@ -97,14 +98,15 @@ export const CalculatorPage: React.FC = () => {
     });
   };
 
-  const scheduleId = 'rmg-2026' as const;
+  const scheduleId: WageScheduleId =
+    profile.wage_schedule_id === 'rmg-2023' ? 'rmg-2023' : 'rmg-2026';
   const scheduleGrades = useMemo(() => {
     const baseGrades = getGradesForSchedule(scheduleId);
     if (isCustomGradeId(activeGrade.id)) {
       return [activeGrade, ...baseGrades];
     }
     return baseGrades;
-  }, [activeGrade]);
+  }, [activeGrade, scheduleId]);
 
   const [gradeId, setGradeId] = useState<string>(() =>
     scheduleGrades.some((g) => g.id === activeGrade.id)
@@ -169,7 +171,7 @@ export const CalculatorPage: React.FC = () => {
     [language, scheduleGrades, t]
   );
 
-  const numericBasicWage = Math.max(0, Number(basicWageInput) || 0);
+  const numericBasicWage = sanitizeNonNegativeNumber(Number(basicWageInput), 0);
   const numericGrossSalary = useMemo(() => {
     const nonBasic =
       selectedGrade.house_rent +
@@ -180,7 +182,7 @@ export const CalculatorPage: React.FC = () => {
   }, [numericBasicWage, selectedGrade]);
 
   const effectiveHourlyOtRate = useMemo(() => {
-    const customVal = useCustomOtRate ? Math.max(0, Number(customOtInput) || 0) : null;
+    const customVal = useCustomOtRate ? sanitizeNonNegativeNumber(Number(customOtInput), 0) : null;
     return calculateHourlyOtRate(numericBasicWage, customVal, dearnessAllowance);
   }, [customOtInput, dearnessAllowance, numericBasicWage, useCustomOtRate]);
 
@@ -232,15 +234,15 @@ export const CalculatorPage: React.FC = () => {
   ]);
 
   const monthlySummary = useMemo(() => {
-    const presentDays = Math.max(0, Math.min(31, Math.round(Number(workDaysInput) || 0)));
-    const absentDays = Math.max(0, Math.min(31, Math.round(Number(absentDaysInput) || 0)));
-    const fridayDays = Math.max(0, Math.min(10, Math.round(Number(fridayDaysInput) || 0)));
-    const totalOtHours = Math.max(0, Number(monthlyOtInput) || 0);
-    const snackCount = Math.max(0, Math.round(Number(snackCountInput) || 0));
-    const nightCount = Math.max(0, Math.round(Number(nightCountInput) || 0));
-    const extraBonus = Math.max(0, Number(extraBonusInput) || 0);
+    const presentDays = Math.min(31, Math.round(sanitizeNonNegativeNumber(Number(workDaysInput), 0)));
+    const absentDays = Math.min(31, Math.round(sanitizeNonNegativeNumber(Number(absentDaysInput), 0)));
+    const fridayDays = Math.min(10, Math.round(sanitizeNonNegativeNumber(Number(fridayDaysInput), 0)));
+    const totalOtHours = sanitizeNonNegativeNumber(Number(monthlyOtInput), 0);
+    const snackCount = Math.round(sanitizeNonNegativeNumber(Number(snackCountInput), 0));
+    const nightCount = Math.round(sanitizeNonNegativeNumber(Number(nightCountInput), 0));
+    const extraBonus = sanitizeNonNegativeNumber(Number(extraBonusInput), 0);
     const festivalBonus = includeFestivalBonus ? profileFestivalBonus : 0;
-    const advanceDeduction = Math.max(0, Number(advanceInput) || 0);
+    const advanceDeduction = sanitizeNonNegativeNumber(Number(advanceInput), 0);
 
     const otPay = roundCurrency(totalOtHours * effectiveHourlyOtRate);
     const snackNightPay = roundCurrency(snackCount * snackRate + nightCount * nightRate);
@@ -418,7 +420,7 @@ export const CalculatorPage: React.FC = () => {
               </p>
             </div>
             <span className="shrink-0 rounded-lg border border-[#B8FF35]/35 bg-[#090D0A] dark:bg-[#B8FF35]/14 px-2 py-0.5 text-[11px] font-extrabold text-[#B8FF35] tabular-nums">
-              {language === 'bn' ? '২০২৬' : '2026'}
+              {language === 'bn' ? toBengaliDigits(activeScheduleMeta.year) : String(activeScheduleMeta.year)}
             </span>
           </div>
 

@@ -26,6 +26,7 @@ export interface PaySlipDisplayData {
   otHours: number;
   otAmount: number;
   allowances: number;
+  holidayDutyBonus?: number;
   attendanceBonus: number;
   targetBonus: number;
   festivalBonus: number;
@@ -535,6 +536,25 @@ export const PaySlipView: React.FC<PaySlipViewProps> = ({
                     {fmt(data.allowances)}
                   </td>
                 </tr>
+                {(data.holidayDutyBonus ?? 0) > 0 && (
+                  <tr>
+                    <td style={{ border: '1px solid #CBD5C0', padding: '7px 9px', color: '#090D0A' }}>
+                      {t('salary.holidayDutyPay')}
+                    </td>
+                    <td
+                      style={{
+                        border: '1px solid #CBD5C0',
+                        padding: '7px 9px',
+                        textAlign: 'right',
+                        fontWeight: 600,
+                        fontVariantNumeric: 'tabular-nums',
+                        color: '#090D0A',
+                      }}
+                    >
+                      {fmt(data.holidayDutyBonus ?? 0)}
+                    </td>
+                  </tr>
+                )}
                 <tr>
                   <td style={{ border: '1px solid #CBD5C0', padding: '7px 9px', color: '#090D0A' }}>
                     {t('salary.attendanceBonus')}

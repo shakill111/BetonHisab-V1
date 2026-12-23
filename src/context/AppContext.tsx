@@ -258,7 +258,8 @@ function loadInitialState(): InitialLoadResult {
       : null;
 
     const parsedProfile = parsed.profile;
-    const inferredScheduleId: WageScheduleId = 'rmg-2026';
+    const inferredScheduleId: WageScheduleId =
+      parsedProfile?.wage_schedule_id === 'rmg-2023' ? 'rmg-2023' : 'rmg-2026';
 
     const hydratedProfile: WorkerProfile = {
       ...defaultState.profile,

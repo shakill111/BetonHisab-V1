@@ -194,7 +194,8 @@ test('TEST C: Earned Leave accrual excludes absent, unpaid leave, OT-only duty, 
       reason: 'Personal',
     },
   ];
-  // 18 present - 1 unpaid leave (Jan 18) + 1 general duty (Jan 23) = 18 eligible worked days
+  // Jan 1..18 includes 3 Fridays (Jan 2, Jan 9, Jan 16) excluded for regular status='present'.
+  // 18 - 3 Fridays - 1 unpaid leave (Jan 18) + 1 general duty (Jan 23) = 15 eligible worked days.
   const worked = countEligibleWorkedDaysForEarnedLeave({
     attendance,
     overtime,
@@ -202,7 +203,7 @@ test('TEST C: Earned Leave accrual excludes absent, unpaid leave, OT-only duty, 
     joinDate: '2024-01-01',
     asOfDate: '2026-01-31',
   });
-  assert.equal(worked, 18);
+  assert.equal(worked, 15);
   const el = calculateAuthoritativeEarnedLeave({
     joinDate: '2024-01-01',
     asOfDate: '2026-01-31',
@@ -210,8 +211,8 @@ test('TEST C: Earned Leave accrual excludes absent, unpaid leave, OT-only duty, 
     divisor: 18,
     maxAccumulationCap: 40,
   });
-  assert.equal(el.grossAccruedDays, 1);
-  assert.equal(el.remainingDays, 1);
+  assert.equal(el.grossAccruedDays, 0);
+  assert.equal(el.remainingDays, 0);
 });
 
 test('TEST D: Earned Leave carry-forward honors factory cap (40) and refused-leave cap (60)', () => {

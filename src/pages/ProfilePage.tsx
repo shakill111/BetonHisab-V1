@@ -245,7 +245,8 @@ export const ProfilePage: React.FC = () => {
     [language, profile.designation, profile.grade_id]
   );
 
-  const activeScheduleMeta = WAGE_SCHEDULES_METADATA['rmg-2026'];
+  const activeScheduleMeta =
+    WAGE_SCHEDULES_METADATA[profile.wage_schedule_id === 'rmg-2023' ? 'rmg-2023' : 'rmg-2026'];
   const formScheduleMeta = WAGE_SCHEDULES_METADATA[wageScheduleId];
 
   const effectiveOtRate = useMemo(
@@ -271,7 +272,8 @@ export const ProfilePage: React.FC = () => {
   };
 
   const openJobEditSheet = () => {
-    const curSchedule: WageScheduleId = 'rmg-2026';
+    const curSchedule: WageScheduleId =
+      profile.wage_schedule_id === 'rmg-2023' ? 'rmg-2023' : 'rmg-2026';
     const available2026Grades = getGradesForSchedule(curSchedule);
     const isCustomGrade = isCustomGradeId(profile.grade_id);
     const resolvedGradeId =
@@ -308,7 +310,7 @@ export const ProfilePage: React.FC = () => {
   };
 
   const handleScheduleChange = (nextSched: string) => {
-    const typed: WageScheduleId = nextSched === 'rmg-2026' ? 'rmg-2026' : 'rmg-2026';
+    const typed: WageScheduleId = nextSched === 'rmg-2023' ? 'rmg-2023' : 'rmg-2026';
     setWageScheduleId(typed);
     if (isCustomGradeId(gradeId)) return;
     const nextGrades = getGradesForSchedule(typed);

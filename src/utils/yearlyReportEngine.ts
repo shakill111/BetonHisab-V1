@@ -205,7 +205,8 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
         manualTargetBonus: profile.target_bonus ?? 0,
       });
       const bonuses = round2(calc.attendanceBonus + calc.targetBonus + calc.festivalBonus);
-      const otCombined = round2(calc.otAmount + calc.allowances);
+      const allowancesWithHolidayDuty = round2(calc.allowances + (calc.holidayDutyBonus ?? 0));
+      const otCombined = round2(calc.otAmount + allowancesWithHolidayDuty);
 
       activeMonthsCount += 1;
       totalEarned = round2(totalEarned + calc.netPay);
@@ -227,7 +228,7 @@ export function buildYearlyReportData(params: BuildYearlyReportParams): YearlyRe
         otHours: calc.otHours,
         baseSalary: calc.baseSalary,
         otAmount: calc.otAmount,
-        allowances: calc.allowances,
+        allowances: allowancesWithHolidayDuty,
         otAndAllowances: otCombined,
         attendanceBonus: calc.attendanceBonus,
         targetBonus: calc.targetBonus,
