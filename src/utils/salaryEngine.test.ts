@@ -102,6 +102,9 @@ test('calculateMonthSalary sums OT, 40 Tk snack, 100 Tk night bills, target bonu
       snack_bill: true,
       night_bill: true,
       calculated_amount: 515.36,
+      hourly_ot_rate: 64.42,
+      allowance_pay: 0,
+      calculated_amount_includes_allowances: false,
     },
     // Different user record should be ignored
     {

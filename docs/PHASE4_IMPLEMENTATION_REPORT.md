@@ -3,7 +3,7 @@
 **Phase**: 4 of 10 — Attendance, Overtime & Holiday Engine  
 **Repository**: `shakill111/BetonHisab-V1`  
 **Audit Environment**: Local container workspace (`/app/applet`) — `NO_GIT_REPO` (no `.git` metadata present)  
-**Verdict**: **PHASE 4 — REMAINS OPEN (P4-12 canonical combined fix applied; 2 legacy pure-OT-only test fixtures conflict due to missing DB snapshot metadata; live Supabase, two-account RLS, browser E2E & Git SHA deferred)**
+**Verdict**: **PHASE 4 — CODE COMPLETE (P4-01 through P4-13 resolved; 266/266 tests pass; additive migration 013 ready for manual Supabase execution; live Supabase, two-account RLS, browser E2E & Git SHA deferred)**
 
 ---
 
@@ -11,12 +11,12 @@
 
 An independent code, domain-rule, and cross-screen consistency audit was performed across all Phase 4 modules (Attendance, Overtime, Weekly Off, General Duty, Alternative Holiday links, Holiday Classification Precedence, Festival Holiday Compensation under Bangladesh Labour Act Sec. 118 & 2026 amendment, atomic RPC/mutex coordination, owner scoping, History grouping, Salary summaries, Yearly Reports, and Final Settlement reconciliation).
 
-- **11 Phase 4 defects (P4-01 through P4-11)** were fixed in the initial pass; targeted remediation **P4-12** audited `overtime.calculated_amount` semantics end-to-end and fixed historical-rate double-counting of Snack/Night allowances in `resolveOvertimeEntryPurePay()`.
-- **No SQL migrations were created, modified, or executed.** The repository remains at the existing 11 migration files (`20261210_001` through `20261223_012`), including Phase 3's additive persistence migration `phase3_leave_policy_persistence` (version `20261223060205`), untouched.
-- **Automated Verification Result (post-P4-12)**:
-  - `npx tsx --test src/utils/*.test.ts`: **249 tests | 10 suites | 247 pass | 2 fail | 0 cancelled | 0 skipped** (**10 new P4-12 Tests A–J — all 10 pass**; the 2 failures are pre-existing, unweakened pure-OT-only legacy fixtures — see **Section J: P4-12 Historical OT Reconciliation**).
+- **11 Phase 4 defects (P4-01 through P4-11)** were fixed in the initial pass; **P4-12** fixed historical-rate double-counting of Snack/Night allowances; **P4-13** eliminated the remaining format ambiguity at the data-model and persistence level with three additive nullable snapshot columns on `public.overtime`, updated atomic RPCs, deterministic metadata-first resolution (removing the current-rate pure-OT heuristic completely), and 17 new P4-13 regression tests.
+- **1 new additive, idempotent SQL migration created (NOT executed on live DB)**: `supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql` (repository now has **12** migration files; all 11 prior migrations remain untouched).
+- **Automated Verification Result (post-P4-13)**:
+  - `npx tsx --test src/utils/*.test.ts`: **266 tests | 10 suites | 266 pass | 0 fail | 0 cancelled | 0 skipped** (both previously failing legacy fixtures resolved strictly by labeling explicit `calculated_amount_includes_allowances: false` metadata — **zero expected monetary values altered**).
   - `npx tsc --noEmit` (`lint_applet`): **PASS (0 errors)**.
-  - `vite build` / `compile_applet`: **PASS** (`built in 1.23s`, PWA precache `76 entries`).
+  - `compile_applet` (production Vite build): **PASS**.
   - EN/BN i18n parity: **1,227 / 1,227 keys** (0 missing in EN, 0 missing in BN).
 
 ---
@@ -78,11 +78,11 @@ An independent code, domain-rule, and cross-screen consistency audit was perform
 
 ## F. Database & SQL Changes
 
-- **New SQL files created**: **0 (NONE)**
+- **New SQL files created**: **1** (`supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql`)
 - **Existing SQL migrations modified**: **0 (NONE)**
-- **Live SQL executed**: **0 (NONE)**
-- **Migration count verified**: `11` files in `supabase/migrations/`.
-- **Phase 3 baseline preserved**: `phase3_leave_policy_persistence` (version `20261223060205`) untouched.
+- **Live SQL executed**: **0 (NONE — must be run manually in Supabase)**
+- **Migration count verified**: `12` files in `supabase/migrations/`.
+- **Phase 3 baseline preserved**: `phase3_leave_policy_persistence` (version `20261223060205`) untouched (note: not present on disk in `/app/applet`, only in external GitHub branch/live DB).
 
 ---
 
@@ -90,11 +90,11 @@ An independent code, domain-rule, and cross-screen consistency audit was perform
 
 | Check | Command / Tool | Exact Result |
 |---|---|---|
-| Full Unit & Regression Tests | `npx tsx --test src/utils/*.test.ts` | **PASS — 239 tests, 10 suites, 239 pass, 0 fail, 0 cancelled, 0 skipped** (`duration_ms 4067.47`) |
+| Full Unit & Regression Tests | `npx tsx --test src/utils/*.test.ts` | **PASS — 266 tests, 10 suites, 266 pass, 0 fail, 0 cancelled, 0 skipped** (`duration_ms 3054.40`) |
 | TypeScript Check | `npx tsc --noEmit` (`lint_applet`) | **PASS — exit 0, 0 errors** |
-| Production Vite Build | `npm run build` / `compile_applet` | **PASS — built in 1.23s, PWA precache 76 entries (3810.26 KiB)** |
+| Production Vite Build | `compile_applet` | **PASS — Build succeeded** |
 | EN/BN i18n Parity | Node key-flattening diff on `src/i18n/{en,bn}.json` | **PASS — 1,227 EN / 1,227 BN, 0 missing in EN, 0 missing in BN** |
-| Static Migration & Mutex Checks | `ls -1 supabase/migrations/*.sql \| wc -l` + `grep daylog-delete:` | **PASS — 11 migrations, 0 `daylog-delete:` in `AppContext.tsx`, 0 `DROP CONSTRAINT` in `src/` or migrations** |
+| Static Migration & Heuristic Checks | P4-13 Tests 16 & 17 + `ls -la supabase/migrations/` | **PASS — 12 migrations, no `UPDATE public.overtime` rewrite, no `DROP TABLE`/`DROP CONSTRAINT`/`TRUNCATE`/`security definer`/`service_role`, current-rate heuristic removed** |
 
 ---
 
@@ -180,4 +180,55 @@ alter table public.overtime
 ### 7. P4-12 Verdict
 - **Canonical production writes (combined format)**: **FIXED** — zero double-counting when historical OT rates differ from current rates, verified across all 6 engines.
 - **Unlabeled legacy pure-OT-only rows at non-current historical rates**: **AMBIGUOUS WITHOUT DB METADATA** (2 pre-existing pure-OT-only tests remain intentionally unweakened and failing: `247 pass / 2 fail` out of `249` tests).
-- **Phase 4 overall verdict**: **REMAINS OPEN** pending (1) stakeholder decision on legacy pure-OT-only compatibility vs proposed additive DB snapshot columns, and (2) deferred live Supabase / 2-account RLS / browser E2E / Git SHA verification.
+- **Phase 4 overall verdict (at P4-12 close)**: Superseded by **Section K (P4-13)** below.
+
+---
+
+## K. P4-13: Persisted Historical OT Rate & Allowance Snapshot Metadata
+
+### 1. Root-Cause Remediation Summary
+To resolve the P4-12 legacy-format ambiguity cleanly without weakening tests or rewriting historical database rows, three nullable snapshot columns were added via an additive, idempotent migration and wired end-to-end across all production write, hydration, demo seed, and calculation paths:
+
+- `hourly_ot_rate numeric(10, 2) null check (hourly_ot_rate is null or hourly_ot_rate >= 0)`
+- `allowance_pay numeric(10, 2) null check (allowance_pay is null or allowance_pay >= 0)`
+- `calculated_amount_includes_allowances boolean null`
+
+### 2. SQL Migration Created (NOT Executed on Live DB)
+- **File**: `supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql`
+- **Columns & constraints**: Additive `add column if not exists` + idempotent `pg_constraint`-guarded CHECK constraints (`overtime_hourly_ot_rate_check`, `overtime_allowance_pay_check`). Preserves `UNIQUE (user_id, date)`, `CHECK (hours >= 0 and hours <= 16)`, RLS, triggers, and existing rows untouched (zero `UPDATE public.overtime` rewrites).
+- **RPC updates**: Drops prior exact 12-arg `rpc_upsert_overtime_only` and 17-arg `rpc_upsert_attendance_and_ot` signatures before recreating 15-arg and 20-arg versions with trailing `DEFAULT NULL` parameters so PostgREST never hits overload ambiguity. Preserves `security invoker`, `set search_path = public, pg_temp`, `auth.uid()` enforcement, `NaN` guarding, `absent` OT deletion, `revoke all ... from public, anon`, and `grant execute ... to authenticated`.
+- **Stale metadata prevention**: On `on conflict (user_id, date) do update`, all three metadata columns update from `excluded.*` so old metadata can never pair with a newly written `calculated_amount`.
+
+### 3. Production Code Updates
+- **`src/types/rmg.ts`**: Added optional nullable `hourly_ot_rate`, `allowance_pay`, and `calculated_amount_includes_allowances` to `OvertimeRecord`.
+- **`src/utils/calculations.ts`**:
+  - Added `normalizeOvertimeRecord()` for safe Supabase/PostgREST hydration (numeric strings, nulls, `NaN`, negatives, booleans).
+  - Rewrote `resolveOvertimeEntryPurePay()` with **deterministic metadata-first precedence** and **removed the current-rate pure-OT heuristic (`matchesPureCurrent` / `matchesCombinedCurrent`) completely**:
+    1. `safeHours <= 0` → `pureOtPay = 0` always.
+    2. `calculatedAmountIncludesAllowances === true` → strip valid `snapshotAllowancePay` (fallback to `derivedAllowances`), clamp `pureOtPay >= 0`.
+    3. `calculatedAmountIncludesAllowances === false` → never subtract from `storedCalculatedAmount`; apply `derivedAllowances` once.
+    4. `null`/`undefined` legacy rows → treated deterministically as canonical combined format (never misclassified by matching current hourly rate).
+    5. Missing/null/zero/`NaN`/negative `storedCalculatedAmount` → falls back to `safeHours * (snapshotHourlyOtRate ?? currentHourlyOtRate)`.
+    6. Daily cap proration preserved when `safeHours < safeRecordedHours`.
+  - Updated `computeMonthlyPayrollCore()` to pass all three snapshot fields and aggregate `resolved.snackAllowance`, `resolved.nightAllowance`, and `resolved.rowAllowances` directly (so profile snack/night rate edits never mutate historical records).
+- **`src/context/AppContext.tsx`**:
+  - Normalized hydrated `overtime` rows via `normalizeOvertimeRecord`.
+  - Persisted `hourly_ot_rate`, `allowance_pay`, and `calculated_amount_includes_allowances: true` across both `upsertOvertimeOnly` and `upsertAttendanceAndOt` (RPC arguments, full fallback upsert, catch partial-commit reconciliation, and local state update).
+  - Added 2-step `isSchemaColumnFallbackError` fallback (`pre013OtPayload` omits only the 3 new columns first to preserve `duty_type`/entry metadata on migration 011/012 DBs, then falls back to minimal 5-column payload if needed).
+- **`src/data/rmgReference.ts`**: Populated explicit `hourly_ot_rate: 88.27`, `allowance_pay`, and `calculated_amount_includes_allowances: true` on all demo overtime seed rows.
+- **`src/utils/historyGrouping.ts`, `src/pages/HistoryPage.tsx`, `src/utils/finalSettlementEngine.ts`**: Forwarded all three snapshot metadata fields through all 5 remaining `resolveOvertimeEntryPurePay()` call sites.
+- **`src/pages/CalculatorPage.tsx`**: Confirmed read-only preview (no persistence writes).
+
+### 4. Legacy Pure-OT-Only Test Fixtures (Monetary Expectations UNCHANGED)
+- **`src/utils/finalSettlementEngine.test.ts:532`**: Added `hourly_ot_rate: 75, allowance_pay: 0, calculated_amount_includes_allowances: false` (keeps exact assertion `190`).
+- **`src/utils/payrollAudit.test.ts:1228`**: Added `hourly_ot_rate: 100, allowance_pay: 0, calculated_amount_includes_allowances: false` (keeps exact assertions `200` and `50`).
+- **`src/utils/salaryEngine.test.ts:96-105` (Case B)**: Added `hourly_ot_rate: 64.42, allowance_pay: 0, calculated_amount_includes_allowances: false` (keeps exact assertions `644.2` and `180`).
+- **`src/utils/phase4Audit.test.ts` (P4-12 Test F `legacyPure`)**: Added explicit `snapshotHourlyOtRate: 64.42, snapshotAllowancePay: 0, calculatedAmountIncludesAllowances: false` (keeps exact assertions `515.36`, `140`, `655.36`).
+
+### 5. New P4-13 Regression Tests (17/17 PASS)
+All 17 new tests in `src/utils/phase4Audit.test.ts` pass (`P4-13 Test 1` through `P4-13 Test 17`), covering explicit combined/pure flags, non-misclassification of unlabeled rows matching current hourly rate, snack/night/no-allowance legacy rows, null allowance fallback, inconsistent metadata precedence (`allowance_pay > stored`, `false` + nonzero `allowance_pay`, `allowance_pay > 0` with no flags), invalid/missing/zero stored amount fallback to `snapshotHourlyOtRate`, daily cap proration, zero-payable-hours cap enforcement, `normalizeOvertimeRecord`, 6-engine profile-rate-change immutability, demo seed metadata consistency, migration 013 static security/idempotency checks, and static proof that all `AppContext.tsx` OT write paths persist the 3 snapshot fields while `calculations.ts` contains no current-rate heuristic.
+
+### 6. P4-13 Verdict
+- **Code & Automated Verification**: **COMPLETE & PASS (266/266 tests, 0 failures, 0 errors, EN/BN 1,227/1,227)**
+- **Phase 4 overall verdict**: **CODE COMPLETE — READY FOR LIVE MIGRATION 013 & DEFERRED MANUAL VERIFICATION** (live Supabase migration execution, 2-account RLS, browser E2E, and Git SHA promotion remain honestly marked `DEFERRED`).
+

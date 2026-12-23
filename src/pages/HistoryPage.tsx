@@ -250,6 +250,9 @@ export const HistoryPage: React.FC = () => {
               snackBill: entry.snack_bill,
               nightBill: entry.night_bill,
               storedCalculatedAmount: entry.calculated_amount,
+              snapshotHourlyOtRate: entry.hourly_ot_rate,
+              snapshotAllowancePay: entry.allowance_pay,
+              calculatedAmountIncludesAllowances: entry.calculated_amount_includes_allowances,
               snackRate,
               nightRate,
             }).combinedPay;
@@ -369,6 +372,9 @@ export const HistoryPage: React.FC = () => {
           snackBill: entry.snack_bill,
           nightBill: entry.night_bill,
           storedCalculatedAmount: entry.calculated_amount,
+          snapshotHourlyOtRate: entry.hourly_ot_rate,
+          snapshotAllowancePay: entry.allowance_pay,
+          calculatedAmountIncludesAllowances: entry.calculated_amount_includes_allowances,
           snackRate,
           nightRate,
         }).combinedPay;

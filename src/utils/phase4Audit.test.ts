@@ -15,8 +15,10 @@ import {
   DEFAULT_MAX_PAYABLE_DAILY_OT_HOURS,
   calculateHourlyOtRate,
   calculateMonthlyPayroll,
+  normalizeOvertimeRecord,
   resolveOvertimeEntryPurePay,
 } from './calculations';
+import { createInitialSeedData } from '../data/rmgReference';
 import {
   buildAlternativeHolidayLinks,
   calculateTimeRangeDuration,
@@ -1011,7 +1013,7 @@ test('P4-12 Test F: current-rate stored records keep exact calculation (combined
   assert.equal(combined.rowAllowances, 140);
   assert.equal(combined.combinedPay, 1340);
 
-  // Legacy pure-OT-only format matching current hourly rate (e.g., salaryEngine.test.ts Case B)
+  // Legacy pure-OT-only format explicitly tagged with metadata flag (e.g., salaryEngine.test.ts Case B)
   const legacyPure = resolveOvertimeEntryPurePay({
     hours: 8,
     recordedHours: 8,
@@ -1019,6 +1021,9 @@ test('P4-12 Test F: current-rate stored records keep exact calculation (combined
     snackBill: true,
     nightBill: true,
     storedCalculatedAmount: 515.36, // 8 * 64.42 (no allowances included)
+    snapshotHourlyOtRate: 64.42,
+    snapshotAllowancePay: 0,
+    calculatedAmountIncludesAllowances: false,
     snackRate: 40,
     nightRate: 100,
   });
@@ -1259,4 +1264,519 @@ test('P4-12 Test J: cross-engine parity for historical OT rate + allowances acro
   assert.equal(augUnpaid.otHours, 10);
   assert.equal(augUnpaid.snackNightPay, 140);
 });
+
+// ============================================================================
+// P4-13: Persisted Historical OT Rate & Allowance Snapshot Metadata
+// ============================================================================
+test('P4-13 Test 1: explicit combined metadata (true) preserves historical rate and strips snapshot allowance_pay without double-counting', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 1140,
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 140,
+    calculatedAmountIncludesAllowances: true,
+    snackRate: 60, // changed current rate must NOT override snapshot allowance_pay
+    nightRate: 150,
+  });
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.rowAllowances, 140);
+  assert.equal(res.snackAllowance + res.nightAllowance, 140);
+  assert.equal(res.combinedPay, 1140);
+});
+
+test('P4-13 Test 2: explicit pure-OT-only metadata (false) with different historical rate never subtracts allowances', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 10,
+    recordedHours: 10,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 1000,
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 0,
+    calculatedAmountIncludesAllowances: false,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 1000);
+  assert.equal(res.snackAllowance, 40);
+  assert.equal(res.nightAllowance, 100);
+  assert.equal(res.rowAllowances, 140);
+  assert.equal(res.combinedPay, 1140);
+});
+
+test('P4-13 Test 3: explicit pure-OT-only metadata (false) preserves lower historical rate (2h * 75 + 40 = 190)', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 2,
+    recordedHours: 2,
+    hourlyOtRate: 100.96,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 150,
+    snapshotHourlyOtRate: 75,
+    snapshotAllowancePay: 0,
+    calculatedAmountIncludesAllowances: false,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 150);
+  assert.equal(res.rowAllowances, 40);
+  assert.equal(res.combinedPay, 190);
+});
+
+test('P4-13 Test 4: legacy null/undefined metadata matching current-rate pure OT (1200 === 10 * 120) is NOT misclassified as pure-OT-only', () => {
+  for (const metaFlag of [null, undefined] as const) {
+    const res = resolveOvertimeEntryPurePay({
+      hours: 10,
+      recordedHours: 10,
+      hourlyOtRate: 120,
+      snackBill: true,
+      nightBill: true,
+      storedCalculatedAmount: 1200, // historical 106/h * 10 + 140 = 1200, coincidentally equal to 10 * 120
+      snapshotHourlyOtRate: null,
+      snapshotAllowancePay: null,
+      calculatedAmountIncludesAllowances: metaFlag,
+      snackRate: 40,
+      nightRate: 100,
+    });
+    assert.equal(res.pureOtPay, 1060);
+    assert.equal(res.rowAllowances, 140);
+    assert.equal(res.combinedPay, 1200);
+  }
+});
+
+test('P4-13 Test 5: legacy null metadata with snack-only, night-only, and no-allowance rows follows canonical combined format', () => {
+  const snackOnly = resolveOvertimeEntryPurePay({
+    hours: 5,
+    recordedHours: 5,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 600, // coincides with 5 * 120; must still treat as combined (560 + 40)
+    calculatedAmountIncludesAllowances: null,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(snackOnly.pureOtPay, 560);
+  assert.equal(snackOnly.rowAllowances, 40);
+  assert.equal(snackOnly.combinedPay, 600);
+
+  const nightOnly = resolveOvertimeEntryPurePay({
+    hours: 5,
+    recordedHours: 5,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: true,
+    storedCalculatedAmount: 600, // coincides with 5 * 120; must still treat as combined (500 + 100)
+    calculatedAmountIncludesAllowances: null,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(nightOnly.pureOtPay, 500);
+  assert.equal(nightOnly.rowAllowances, 100);
+  assert.equal(nightOnly.combinedPay, 600);
+
+  const noAllow = resolveOvertimeEntryPurePay({
+    hours: 5,
+    recordedHours: 5,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: false,
+    storedCalculatedAmount: 500,
+    calculatedAmountIncludesAllowances: null,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(noAllow.pureOtPay, 500);
+  assert.equal(noAllow.rowAllowances, 0);
+  assert.equal(noAllow.combinedPay, 500);
+});
+
+test('P4-13 Test 6: explicit combined metadata with null allowance_pay falls back deterministically to derived allowances', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 6,
+    recordedHours: 6,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 640, // 6 * 100 + 40
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: null,
+    calculatedAmountIncludesAllowances: true,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 600);
+  assert.equal(res.snackAllowance, 40);
+  assert.equal(res.nightAllowance, 0);
+  assert.equal(res.rowAllowances, 40);
+  assert.equal(res.combinedPay, 640);
+});
+
+test('P4-13 Test 7: explicit combined metadata with inconsistent allowance_pay > storedCalculatedAmount clamps pureOtPay >= 0', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 2,
+    recordedHours: 2,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: true,
+    storedCalculatedAmount: 100,
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 140,
+    calculatedAmountIncludesAllowances: true,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 0);
+  assert.equal(res.rowAllowances, 140);
+  assert.equal(res.combinedPay, 140);
+});
+
+test('P4-13 Test 8: explicit pure-OT-only flag (false) wins over inconsistent nonzero allowance_pay', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 4,
+    recordedHours: 4,
+    hourlyOtRate: 120,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 400,
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 99,
+    calculatedAmountIncludesAllowances: false,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 400);
+  assert.equal(res.rowAllowances, 40);
+  assert.equal(res.combinedPay, 440);
+});
+
+test('P4-13 Test 9: combined metadata with allowance_pay > 0 and neither bill flag set maintains snack + night === rowAllowances', () => {
+  const res = resolveOvertimeEntryPurePay({
+    hours: 4,
+    recordedHours: 4,
+    hourlyOtRate: 120,
+    snackBill: false,
+    nightBill: false,
+    storedCalculatedAmount: 440,
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 40,
+    calculatedAmountIncludesAllowances: true,
+    snackRate: 40,
+    nightRate: 100,
+  });
+  assert.equal(res.pureOtPay, 400);
+  assert.equal(res.rowAllowances, 40);
+  assert.equal(res.snackAllowance + res.nightAllowance, 40);
+  assert.equal(res.combinedPay, 440);
+});
+
+test('P4-13 Test 10: invalid/missing/zero storedCalculatedAmount uses snapshotHourlyOtRate when valid, else current hourlyOtRate', () => {
+  for (const invalid of [undefined, null, 0, Number.NaN, -100]) {
+    const withSnapshot = resolveOvertimeEntryPurePay({
+      hours: 5,
+      recordedHours: 5,
+      hourlyOtRate: 120,
+      snackBill: true,
+      nightBill: false,
+      storedCalculatedAmount: invalid as number | null | undefined,
+      snapshotHourlyOtRate: 90,
+      snapshotAllowancePay: 40,
+      calculatedAmountIncludesAllowances: true,
+      snackRate: 50,
+      nightRate: 100,
+    });
+    assert.equal(withSnapshot.pureOtPay, 450);
+    assert.equal(withSnapshot.rowAllowances, 40);
+    assert.equal(withSnapshot.combinedPay, 490);
+
+    const withoutSnapshot = resolveOvertimeEntryPurePay({
+      hours: 5,
+      recordedHours: 5,
+      hourlyOtRate: 120,
+      snackBill: true,
+      nightBill: false,
+      storedCalculatedAmount: invalid as number | null | undefined,
+      snapshotHourlyOtRate: null,
+      snapshotAllowancePay: null,
+      calculatedAmountIncludesAllowances: null,
+      snackRate: 50,
+      nightRate: 100,
+    });
+    assert.equal(withoutSnapshot.pureOtPay, 600);
+    assert.equal(withoutSnapshot.rowAllowances, 50);
+    assert.equal(withoutSnapshot.combinedPay, 650);
+  }
+});
+
+test('P4-13 Test 11: daily cap proration preserves historical pure OT for both explicit true and explicit false metadata', () => {
+  const cappedCombined = resolveOvertimeEntryPurePay({
+    hours: 6,
+    recordedHours: 10,
+    hourlyOtRate: 150,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 1040, // 10 * 100 + 40
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 40,
+    calculatedAmountIncludesAllowances: true,
+    snackRate: 60,
+    nightRate: 120,
+  });
+  assert.equal(cappedCombined.pureOtPay, 600);
+  assert.equal(cappedCombined.rowAllowances, 40);
+  assert.equal(cappedCombined.combinedPay, 640);
+
+  const cappedPure = resolveOvertimeEntryPurePay({
+    hours: 6,
+    recordedHours: 10,
+    hourlyOtRate: 150,
+    snackBill: true,
+    nightBill: false,
+    storedCalculatedAmount: 1000, // 10 * 100 pure
+    snapshotHourlyOtRate: 100,
+    snapshotAllowancePay: 0,
+    calculatedAmountIncludesAllowances: false,
+    snackRate: 60,
+    nightRate: 120,
+  });
+  assert.equal(cappedPure.pureOtPay, 600);
+  assert.equal(cappedPure.rowAllowances, 60);
+  assert.equal(cappedPure.combinedPay, 660);
+});
+
+test('P4-13 Test 12: zero payable hours always yields pureOtPay = 0 regardless of metadata flag', () => {
+  for (const flag of [true, false, null, undefined] as const) {
+    const res = resolveOvertimeEntryPurePay({
+      hours: 0,
+      recordedHours: 8,
+      hourlyOtRate: 120,
+      snackBill: true,
+      nightBill: false,
+      storedCalculatedAmount: 840,
+      snapshotHourlyOtRate: 100,
+      snapshotAllowancePay: flag === false ? 0 : 40,
+      calculatedAmountIncludesAllowances: flag,
+      snackRate: 40,
+      nightRate: 100,
+    });
+    assert.equal(res.pureOtPay, 0);
+    assert.equal(res.rowAllowances, 40);
+    assert.equal(res.combinedPay, 40);
+  }
+});
+
+test('P4-13 Test 13: normalizeOvertimeRecord handles Postgres numeric strings, invalid numbers, and booleans safely', () => {
+  const fromStrings = normalizeOvertimeRecord({
+    id: 'n1',
+    user_id: OWNER,
+    date: '2026-09-01',
+    hours: 4,
+    snack_bill: true,
+    night_bill: false,
+    calculated_amount: 440,
+    hourly_ot_rate: '100.50' as unknown as number,
+    allowance_pay: '40.00' as unknown as number,
+    calculated_amount_includes_allowances: true,
+  });
+  assert.equal(fromStrings.hourly_ot_rate, 100.5);
+  assert.equal(fromStrings.allowance_pay, 40);
+  assert.equal(fromStrings.calculated_amount_includes_allowances, true);
+
+  const fromInvalid = normalizeOvertimeRecord({
+    id: 'n2',
+    user_id: OWNER,
+    date: '2026-09-02',
+    hours: 4,
+    snack_bill: false,
+    night_bill: false,
+    calculated_amount: 400,
+    hourly_ot_rate: -15,
+    allowance_pay: Number.NaN,
+    calculated_amount_includes_allowances: 'yes' as unknown as boolean,
+  });
+  assert.equal(fromInvalid.hourly_ot_rate, null);
+  assert.equal(fromInvalid.allowance_pay, null);
+  assert.equal(fromInvalid.calculated_amount_includes_allowances, null);
+});
+
+test('P4-13 Test 14: profile OT rate and snack/night rate changes NEVER mutate historical snapshot OT pay across all 6 engines', () => {
+  const attendance: AttendanceRecord[] = [
+    {
+      id: 'p413-att',
+      user_id: OWNER,
+      date: '2026-08-12',
+      status: 'present',
+      note: '',
+      is_holiday_adjustment: false,
+      duty_type: 'normal',
+    },
+  ];
+  const historicalOvertime: OvertimeRecord[] = [
+    {
+      id: 'p413-ot',
+      user_id: OWNER,
+      date: '2026-08-12',
+      hours: 10,
+      snack_bill: true,
+      night_bill: true,
+      calculated_amount: 1140, // historical 100/h * 10 + 40 snack + 100 night
+      hourly_ot_rate: 100,
+      allowance_pay: 140,
+      calculated_amount_includes_allowances: true,
+      duty_type: 'regular_ot',
+    },
+  ];
+
+  // Dramatically changed profile rates (OT: 100 -> 180, snack: 40 -> 75, night: 100 -> 200)
+  const updatedProfile: WorkerProfile = {
+    ...PROFILE,
+    custom_ot_rate: 180,
+    snack_bill_rate: 75,
+    night_bill_rate: 200,
+  };
+
+  const payroll = calculateMonthlyPayroll({
+    userId: OWNER,
+    monthYear: '2026-08',
+    profile: updatedProfile,
+    grade: GRADE,
+    attendance,
+    overtime: historicalOvertime,
+  });
+  assert.equal(payroll.otAmount, 1000);
+  assert.equal(payroll.otBillsPay, 140);
+
+  const salary = calculateMonthSalary(OWNER, 8, 2026, {
+    profile: updatedProfile,
+    grade: GRADE,
+    attendance,
+    overtime: historicalOvertime,
+  });
+  assert.equal(salary.otAmount, 1000);
+  assert.equal(salary.allowances, 140);
+
+  const summary = buildPaySlipMonthSummaries({
+    userId: OWNER,
+    selectedYear: 2026,
+    currentMonthYear: '2026-08',
+    profile: updatedProfile,
+    grade: GRADE,
+    attendance,
+    overtime: historicalOvertime,
+    paySlips: [],
+  }).find((m) => m.monthYear === '2026-08');
+  assert.ok(summary);
+  assert.equal(summary.estimatedNet, salary.netPay);
+
+  const yearly = buildYearlyReportData({
+    userId: OWNER,
+    year: 2026,
+    profile: updatedProfile,
+    grade: GRADE,
+    attendance,
+    overtime: historicalOvertime,
+    paySlips: [],
+    language: 'en',
+  }).months.find((m) => m.monthYear === '2026-08');
+  assert.ok(yearly);
+  assert.equal(yearly.otAmount, 1000);
+  assert.equal(yearly.allowances, 140);
+  assert.equal(yearly.otAndAllowances, 1140);
+
+  const history = buildMonthlyGroupedHistory({
+    attendance,
+    overtime: historicalOvertime,
+    grade: GRADE,
+    ownerUserId: OWNER,
+    profile: updatedProfile,
+  }).find((g) => g.monthYear === '2026-08');
+  assert.ok(history);
+  assert.equal(history.logs[0].breakdown.otComponent, 1140);
+
+  const settlement = reconcileAppDataForSettlement({
+    profile: updatedProfile,
+    grade: GRADE,
+    attendance,
+    overtime: historicalOvertime,
+    leaves: [],
+    holidayEvents: [],
+    leaveAdjustments: [],
+    paySlips: [],
+    joinDate: '2024-01-01',
+    separationDate: '2026-08-31',
+    userId: OWNER,
+  });
+  assert.equal(settlement.lifetimeStats.totalOtAndBillPay, 1140);
+  const aug = settlement.unpaid.unpaidMonths.find((m) => m.monthYear === '2026-08');
+  assert.ok(aug);
+  assert.equal(aug.snackNightPay, 140);
+});
+
+test('P4-13 Test 15: all demo overtime seeds carry explicit valid snapshot metadata matching calculated_amount', () => {
+  const seed = createInitialSeedData('2026-08', '2026-08-15');
+  assert.ok(seed.overtime.length > 0);
+  for (const row of seed.overtime) {
+    assert.equal(typeof row.hourly_ot_rate, 'number');
+    assert.equal(typeof row.allowance_pay, 'number');
+    assert.equal(row.calculated_amount_includes_allowances, true);
+    const expected = Number(((row.hours * (row.hourly_ot_rate ?? 0)) + (row.allowance_pay ?? 0)).toFixed(2));
+    assert.ok(
+      Math.abs(row.calculated_amount - expected) <= 0.02,
+      `Demo row ${row.id}: ${row.calculated_amount} != ${expected}`
+    );
+  }
+});
+
+test('P4-13 Test 16: static verification of migration 013 SQL (additive, idempotent, SECURITY INVOKER, no data rewrite)', () => {
+  const sqlPath = resolve(
+    process.cwd(),
+    'supabase/migrations/20261223_013_phase4_overtime_rate_allowance_metadata.sql'
+  );
+  const sql = readFileSync(sqlPath, 'utf8');
+
+  // 3 additive nullable columns + non-negative CHECK constraints
+  assert.match(sql, /add column if not exists hourly_ot_rate numeric\(10, 2\) null/i);
+  assert.match(sql, /add column if not exists allowance_pay numeric\(10, 2\) null/i);
+  assert.match(sql, /add column if not exists calculated_amount_includes_allowances boolean null/i);
+  assert.match(sql, /overtime_hourly_ot_rate_check/i);
+  assert.match(sql, /overtime_allowance_pay_check/i);
+
+  // Both atomic OT RPCs replaced with pinned search_path, SECURITY INVOKER, auth.uid(), and strict grants
+  assert.match(sql, /create or replace function public\.rpc_upsert_overtime_only\(/i);
+  assert.match(sql, /create or replace function public\.rpc_upsert_attendance_and_ot\(/i);
+  assert.equal((sql.match(/^\s*security invoker\s*$/gim) ?? []).length, 2);
+  assert.equal((sql.match(/set search_path = public, pg_temp/gi) ?? []).length, 2);
+  assert.equal((sql.match(/auth\.uid\(\)/gi) ?? []).length >= 2, true);
+  assert.equal((sql.match(/from public, anon;/gi) ?? []).length, 2);
+  assert.equal((sql.match(/to authenticated;/gi) ?? []).length, 2);
+
+  // No data rewrites, destructive DDL, privilege escalation, or secrets (check executable SQL, ignoring comments)
+  const sqlNoComments = sql.replace(/--.*$/gm, '');
+  assert.doesNotMatch(sqlNoComments, /\bupdate\s+public\.overtime\b/i);
+  assert.doesNotMatch(sqlNoComments, /\bdrop\s+table\b/i);
+  assert.doesNotMatch(sqlNoComments, /\bdrop\s+constraint\b/i);
+  assert.doesNotMatch(sqlNoComments, /\btruncate\b/i);
+  assert.doesNotMatch(sqlNoComments, /security definer/i);
+  assert.doesNotMatch(sqlNoComments, /service_role/i);
+});
+
+test('P4-13 Test 17: AppContext persists all 3 metadata fields across all OT write paths and calculations.ts removes current-rate pure-OT heuristic', () => {
+  const appCtx = readFileSync(resolve(process.cwd(), 'src/context/AppContext.tsx'), 'utf8');
+  assert.equal((appCtx.match(/p_hourly_ot_rate:/g) ?? []).length, 2);
+  assert.equal((appCtx.match(/p_allowance_pay:/g) ?? []).length, 2);
+  assert.equal((appCtx.match(/p_calculated_amount_includes_allowances:/g) ?? []).length, 2);
+  assert.equal((appCtx.match(/calculated_amount_includes_allowances: true/g) ?? []).length, 6); // 2 full fallback + 2 catch recon + 2 state update
+  assert.ok(appCtx.includes('normalizeOvertimeRecord(row)'));
+  assert.ok(appCtx.includes('pre013OtPayload'));
+
+  const calcs = readFileSync(resolve(process.cwd(), 'src/utils/calculations.ts'), 'utf8');
+  assert.equal(calcs.includes('matchesPureCurrent'), false, 'Current-rate pure-OT heuristic must be removed');
+  assert.equal(calcs.includes('matchesCombinedCurrent'), false, 'Current-rate combined heuristic must be removed');
+});
+
 

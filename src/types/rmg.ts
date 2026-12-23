@@ -169,6 +169,9 @@ export interface OvertimeRecord {
   snack_bill: boolean;
   night_bill: boolean;
   calculated_amount: number;
+  hourly_ot_rate?: number | null;
+  allowance_pay?: number | null;
+  calculated_amount_includes_allowances?: boolean | null;
   duty_type?: OvertimeDutyType;
   overtime_entry_method?: OvertimeEntryMethod;
   overtime_start_time?: string | null;

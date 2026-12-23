@@ -528,8 +528,19 @@ test('reconcileAppDataForSettlement separates advance vs other deductions and pr
       { id: 'a1', user_id: 'u2', date: '2026-11-02', status: 'present', note: '', is_holiday_adjustment: false },
     ],
     overtime: [
-      // Historical OT saved at older rate: 2h * 75 = 150 pure OT (lower than current ~100.96/h * 2 = 201.92)
-      { id: 'o1', user_id: 'u2', date: '2026-11-02', hours: 2, snack_bill: true, night_bill: false, calculated_amount: 150 },
+      // Historical OT saved at older rate: 2h * 75 = 150 pure OT only (lower than current ~100.96/h * 2 = 201.92)
+      {
+        id: 'o1',
+        user_id: 'u2',
+        date: '2026-11-02',
+        hours: 2,
+        snack_bill: true,
+        night_bill: false,
+        calculated_amount: 150,
+        hourly_ot_rate: 75,
+        allowance_pay: 0,
+        calculated_amount_includes_allowances: false,
+      },
     ],
     leaves: [],
     paySlips: [

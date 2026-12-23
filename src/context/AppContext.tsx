@@ -55,6 +55,7 @@ import {
   calculateDailyOtAmount,
   calculateHourlyOtRate,
   countCompletedHolidayAdjustments,
+  normalizeOvertimeRecord,
 } from '../utils/calculations';
 import { getCurrentMonthYear, getTodayIsoDate } from '../utils/dateHelpers';
 import {
@@ -895,7 +896,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? prev.attendance
                 : [],
             overtime: Array.isArray(otData)
-              ? (otData as OvertimeRecord[])
+              ? (otData as OvertimeRecord[]).map((row) => normalizeOvertimeRecord(row))
               : isSameUser
                 ? prev.overtime
                 : [],
@@ -2220,6 +2221,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   p_break_duration: clampedBreakDuration,
                   p_remove_existing_attendance: shouldRemoveAttendance,
                   p_ensure_attendance_fallback: needsAttendanceFallback,
+                  p_hourly_ot_rate: hasOtPayload ? hourlyRate : null,
+                  p_allowance_pay: hasOtPayload ? otCalc.allowancePay : null,
+                  p_calculated_amount_includes_allowances: hasOtPayload ? true : null,
                 }),
               legacyFallback: async () => {
                 if (shouldRemoveAttendance) {
@@ -2233,7 +2237,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
 
                 if (hasOtPayload) {
-                  const fullOtPayload = {
+                  const pre013OtPayload = {
                     user_id: userId,
                     date: params.date,
                     hours: effectiveHours,
@@ -2246,23 +2250,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     overtime_end_time: params.overtimeEndTime ?? null,
                     overtime_break_duration: clampedBreakDuration,
                   };
+                  const fullOtPayload = {
+                    ...pre013OtPayload,
+                    hourly_ot_rate: hourlyRate,
+                    allowance_pay: otCalc.allowancePay,
+                    calculated_amount_includes_allowances: true,
+                  };
                   const otRes = await supabase!
                     .from('overtime')
                     .upsert(fullOtPayload, { onConflict: 'user_id,date' });
                   if (otRes.error) {
                     if (isSchemaColumnFallbackError(otRes.error)) {
-                      const fallbackOtRes = await supabase!.from('overtime').upsert(
-                        {
-                          user_id: userId,
-                          date: params.date,
-                          hours: effectiveHours,
-                          snack_bill: params.snackBill,
-                          night_bill: params.nightBill,
-                          calculated_amount: otCalc.total,
-                        },
-                        { onConflict: 'user_id,date' }
-                      );
-                      assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                      const pre013Res = await supabase!
+                        .from('overtime')
+                        .upsert(pre013OtPayload, { onConflict: 'user_id,date' });
+                      if (pre013Res.error) {
+                        if (isSchemaColumnFallbackError(pre013Res.error)) {
+                          const fallbackOtRes = await supabase!.from('overtime').upsert(
+                            {
+                              user_id: userId,
+                              date: params.date,
+                              hours: effectiveHours,
+                              snack_bill: params.snackBill,
+                              night_bill: params.nightBill,
+                              calculated_amount: otCalc.total,
+                            },
+                            { onConflict: 'user_id,date' }
+                          );
+                          assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                        } else {
+                          assertSupabaseSuccess(pre013Res, 'Failed to save overtime', 'common.saveFailed');
+                        }
+                      }
                     } else {
                       assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
                     }
@@ -2345,6 +2364,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     snack_bill: params.snackBill,
                     night_bill: params.nightBill,
                     calculated_amount: otCalc.total,
+                    hourly_ot_rate: hourlyRate,
+                    allowance_pay: otCalc.allowancePay,
+                    calculated_amount_includes_allowances: true,
                     duty_type: resolvedDutyType,
                     overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
                     overtime_start_time: params.overtimeStartTime ?? null,
@@ -2382,6 +2404,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               snack_bill: params.snackBill,
               night_bill: params.nightBill,
               calculated_amount: otCalc.total,
+              hourly_ot_rate: hourlyRate,
+              allowance_pay: otCalc.allowancePay,
+              calculated_amount_includes_allowances: true,
               duty_type: resolvedDutyType,
               overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
               overtime_start_time: params.overtimeStartTime ?? null,
@@ -3092,6 +3117,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   p_ot_start_time: params.overtimeStartTime ?? null,
                   p_ot_end_time: params.overtimeEndTime ?? null,
                   p_ot_break_duration: clampedBreakDuration,
+                  p_hourly_ot_rate: hasOtPayload ? hourlyRate : null,
+                  p_allowance_pay: hasOtPayload ? otCalc.allowancePay : null,
+                  p_calculated_amount_includes_allowances: hasOtPayload ? true : null,
                 }),
               legacyFallback: async () => {
                 if (conflictFilter) {
@@ -3147,7 +3175,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 committedAttInFallback = true;
 
                 if (hasOtPayload) {
-                  const fullOtPayload = {
+                  const pre013OtPayload = {
                     user_id: userId,
                     date: params.date,
                     hours: effectiveHours,
@@ -3160,23 +3188,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     overtime_end_time: params.overtimeEndTime ?? null,
                     overtime_break_duration: clampedBreakDuration,
                   };
+                  const fullOtPayload = {
+                    ...pre013OtPayload,
+                    hourly_ot_rate: hourlyRate,
+                    allowance_pay: otCalc.allowancePay,
+                    calculated_amount_includes_allowances: true,
+                  };
                   const otRes = await supabase!
                     .from('overtime')
                     .upsert(fullOtPayload, { onConflict: 'user_id,date' });
                   if (otRes.error) {
                     if (isSchemaColumnFallbackError(otRes.error)) {
-                      const fallbackOtRes = await supabase!.from('overtime').upsert(
-                        {
-                          user_id: userId,
-                          date: params.date,
-                          hours: effectiveHours,
-                          snack_bill: effectiveSnack,
-                          night_bill: effectiveNight,
-                          calculated_amount: otCalc.total,
-                        },
-                        { onConflict: 'user_id,date' }
-                      );
-                      assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                      const pre013Res = await supabase!
+                        .from('overtime')
+                        .upsert(pre013OtPayload, { onConflict: 'user_id,date' });
+                      if (pre013Res.error) {
+                        if (isSchemaColumnFallbackError(pre013Res.error)) {
+                          const fallbackOtRes = await supabase!.from('overtime').upsert(
+                            {
+                              user_id: userId,
+                              date: params.date,
+                              hours: effectiveHours,
+                              snack_bill: effectiveSnack,
+                              night_bill: effectiveNight,
+                              calculated_amount: otCalc.total,
+                            },
+                            { onConflict: 'user_id,date' }
+                          );
+                          assertSupabaseSuccess(fallbackOtRes, 'Failed to save overtime', 'common.saveFailed');
+                        } else {
+                          assertSupabaseSuccess(pre013Res, 'Failed to save overtime', 'common.saveFailed');
+                        }
+                      }
                     } else {
                       assertSupabaseSuccess(otRes, 'Failed to save overtime', 'common.saveFailed');
                     }
@@ -3265,6 +3308,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     snack_bill: effectiveSnack,
                     night_bill: effectiveNight,
                     calculated_amount: otCalc.total,
+                    hourly_ot_rate: hourlyRate,
+                    allowance_pay: otCalc.allowancePay,
+                    calculated_amount_includes_allowances: true,
                     duty_type: resolvedOtDutyType,
                     overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
                     overtime_start_time: params.overtimeStartTime ?? null,
@@ -3339,6 +3385,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               snack_bill: effectiveSnack,
               night_bill: effectiveNight,
               calculated_amount: otCalc.total,
+              hourly_ot_rate: hourlyRate,
+              allowance_pay: otCalc.allowancePay,
+              calculated_amount_includes_allowances: true,
               duty_type: resolvedOtDutyType,
               overtime_entry_method: params.overtimeEntryMethod ?? 'hours',
               overtime_start_time: params.overtimeStartTime ?? null,

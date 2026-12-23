@@ -562,6 +562,9 @@ export function createInitialSeedData(
       snack_bill: item.snackBill,
       night_bill: item.nightBill,
       calculated_amount: item.otAmount,
+      hourly_ot_rate: 88.27,
+      allowance_pay: (item.snackBill ? 40 : 0) + (item.nightBill ? 100 : 0),
+      calculated_amount_includes_allowances: true,
     }));
 
   // Sample previous-month records so History accordion & Reports have coherent prior-month data
@@ -570,8 +573,30 @@ export function createInitialSeedData(
     { id: 'att-demo-prev-2', user_id: 'worker-local-01', date: p(25), status: 'present', note: 'Line 3 Sewing', is_holiday_adjustment: false },
   ];
   const prevOvertime: OvertimeRecord[] = [
-    { id: 'ot-demo-prev-1', user_id: 'worker-local-01', date: p(24), hours: 3, snack_bill: true, night_bill: false, calculated_amount: 304.81 },
-    { id: 'ot-demo-prev-2', user_id: 'worker-local-01', date: p(25), hours: 2, snack_bill: false, night_bill: false, calculated_amount: 176.54 },
+    {
+      id: 'ot-demo-prev-1',
+      user_id: 'worker-local-01',
+      date: p(24),
+      hours: 3,
+      snack_bill: true,
+      night_bill: false,
+      calculated_amount: 304.81,
+      hourly_ot_rate: 88.27,
+      allowance_pay: 40,
+      calculated_amount_includes_allowances: true,
+    },
+    {
+      id: 'ot-demo-prev-2',
+      user_id: 'worker-local-01',
+      date: p(25),
+      hours: 2,
+      snack_bill: false,
+      night_bill: false,
+      calculated_amount: 176.54,
+      hourly_ot_rate: 88.27,
+      allowance_pay: 0,
+      calculated_amount_includes_allowances: true,
+    },
   ];
 
   const leaveDay = maxCurrentDay > 1 ? Math.min(maxCurrentDay - 1, 6) : 1;

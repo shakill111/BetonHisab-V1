@@ -82,30 +82,89 @@ export function resolveAllowanceRates(
   };
 }
 
+function parseNullableNonNegativeNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return null;
+}
+
+/**
+ * Normalizes overtime metadata fields hydrated from Supabase/PostgREST
+ * (handling Postgres numeric strings, nulls, NaN, and negative values safely).
+ */
+export function normalizeOvertimeRecord(record: OvertimeRecord): OvertimeRecord {
+  const parseNumericField = (raw: unknown): number | null => {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
+    return Number.isFinite(parsed) && parsed >= 0 ? roundCurrency(parsed) : null;
+  };
+  const includesRaw = record.calculated_amount_includes_allowances;
+  return {
+    ...record,
+    hourly_ot_rate: parseNumericField(record.hourly_ot_rate),
+    allowance_pay: parseNumericField(record.allowance_pay),
+    calculated_amount_includes_allowances: typeof includesRaw === 'boolean' ? includesRaw : null,
+  };
+}
+
+/**
+ * Splits a resolved allowance total into deterministic non-negative snack and night
+ * components that always sum strictly to `totalAllowance`.
+ */
+function splitAllowanceBreakdown(params: {
+  totalAllowance: number;
+  snackBill: boolean;
+  nightBill: boolean;
+  derivedSnack: number;
+  derivedNight: number;
+}): { snackAllowance: number; nightAllowance: number } {
+  const total = roundCurrency(Math.max(0, params.totalAllowance));
+  const derivedTotal = roundCurrency(params.derivedSnack + params.derivedNight);
+  if (total === derivedTotal) {
+    return {
+      snackAllowance: roundCurrency(params.derivedSnack),
+      nightAllowance: roundCurrency(params.derivedNight),
+    };
+  }
+  if (params.snackBill && !params.nightBill) {
+    return { snackAllowance: total, nightAllowance: 0 };
+  }
+  if (!params.snackBill && params.nightBill) {
+    return { snackAllowance: 0, nightAllowance: total };
+  }
+  if (derivedTotal > 0) {
+    const snackAllowance = roundCurrency(total * (params.derivedSnack / derivedTotal));
+    return {
+      snackAllowance,
+      nightAllowance: roundCurrency(Math.max(0, total - snackAllowance)),
+    };
+  }
+  // Inconsistent snapshot: allowance_pay > 0 with neither flag set
+  return { snackAllowance: total, nightAllowance: 0 };
+}
+
 /**
  * Canonical OT reconciliation shared by payroll, salary, yearly report, history,
  * and final settlement engines.
  *
- * Historical storage semantics (public.overtime has no rate/format snapshot column):
- * - Canonical production writes (AppContext, atomic RPCs, demo seeds) ALWAYS store
- *   combined `calculated_amount = roundCurrency(otPay + snackAllowance + nightAllowance)`.
- * - Legacy pure-OT-only format (preserved for backward compatibility, e.g. salaryEngine.test.ts Case B)
- *   stores `calculated_amount = roundCurrency(hours * hourlyOtRate)` without allowances.
- *
- * Deterministic rule when `storedAmount > 0`:
- * 1. If `safeHours <= 0`, pure OT pay is ALWAYS `0` (cap never bypassed).
- * 2. If `rowAllowances > 0`:
- *    a. Matches current-rate combined (`expectedRecordedPureOt + rowAllowances` ± ৳1.50):
- *       strip `rowAllowances`.
- *    b. Else matches current-rate pure-OT-only (`expectedRecordedPureOt` ± ৳1.50):
- *       keep `storedAmount` as pure OT (legacy format).
- *    c. Else (historical OT rate differs from current rate):
- *       default to canonical combined contract and strip `rowAllowances` (clamped at >= 0)
- *       so historical OT rates remain preserved without double-counting allowances.
- *       NOTE: Without a DB snapshot column (`hourly_ot_rate` or `includes_allowances`),
- *       a combined historical row whose total happens to equal `recordedHours * currentRate`
- *       within ৳1.50 cannot be unambiguously separated from a pure-OT-only row at current rate.
- * 3. If `safeHours < safeRecordedHours`, prorate `historicalPureOt * (safeHours / safeRecordedHours)`.
+ * Deterministic metadata precedence (P4-13):
+ * 1. If `safeHours <= 0`, `pureOtPay` is ALWAYS `0` (daily cap is never bypassed).
+ * 2. When `calculatedAmountIncludesAllowances === true` (explicit combined format):
+ *    - Embedded allowance = valid non-negative `snapshotAllowancePay` (else `derivedAllowances`).
+ *    - `historicalPureOt = max(0, storedAmount - embeddedAllowance)` when `storedAmount > 0`.
+ *    - `rowAllowances = embeddedAllowance`.
+ * 3. When `calculatedAmountIncludesAllowances === false` (explicit pure-OT-only format):
+ *    - Nothing is subtracted from `storedAmount` (even if `snapshotAllowancePay` is nonzero).
+ *    - `historicalPureOt = storedAmount` when `storedAmount > 0`.
+ *    - `rowAllowances = derivedAllowances` (applicable allowances added once).
+ * 4. When `calculatedAmountIncludesAllowances` is `null`/`undefined` (legacy unlabeled rows):
+ *    - Treated deterministically as the canonical combined production contract.
+ *    - NEVER infers pure-OT-only merely because `storedAmount` matches the current hourly rate.
+ * 5. When `storedAmount <= 0` (missing, null, NaN, negative, or zero):
+ *    - Falls back to `safeHours * (validSnapshotHourlyOtRate ?? currentHourlyOtRate)`.
+ * 6. When `safeHours < safeRecordedHours`:
+ *    - Prorates `historicalPureOt * (safeHours / safeRecordedHours)`.
  */
 export function resolveOvertimeEntryPurePay(params: {
   hours: number;
@@ -114,6 +173,9 @@ export function resolveOvertimeEntryPurePay(params: {
   snackBill?: boolean;
   nightBill?: boolean;
   storedCalculatedAmount?: number | null;
+  snapshotHourlyOtRate?: number | null;
+  snapshotAllowancePay?: number | null;
+  calculatedAmountIncludesAllowances?: boolean | null;
   snackRate?: number;
   nightRate?: number;
 }): {
@@ -134,35 +196,39 @@ export function resolveOvertimeEntryPurePay(params: {
   const safeSnackRate = sanitizeNonNegativeNumber(params.snackRate, DEFAULT_SNACK_BILL_BDT);
   const safeNightRate = sanitizeNonNegativeNumber(params.nightRate, DEFAULT_NIGHT_BILL_BDT);
 
-  const snackAllowance = params.snackBill ? safeSnackRate : 0;
-  const nightAllowance = params.nightBill ? safeNightRate : 0;
-  const rowAllowances = roundCurrency(snackAllowance + nightAllowance);
+  const hasSnackBill = Boolean(params.snackBill);
+  const hasNightBill = Boolean(params.nightBill);
+  const derivedSnack = hasSnackBill ? safeSnackRate : 0;
+  const derivedNight = hasNightBill ? safeNightRate : 0;
+  const derivedAllowances = roundCurrency(derivedSnack + derivedNight);
+
+  const validSnapshotRate = parseNullableNonNegativeNumber(params.snapshotHourlyOtRate);
+  const validSnapshotAllowance = parseNullableNonNegativeNumber(params.snapshotAllowancePay);
+  const isExplicitPureOtOnly = params.calculatedAmountIncludesAllowances === false;
+
+  const rowAllowances = isExplicitPureOtOnly
+    ? derivedAllowances
+    : validSnapshotAllowance !== null
+      ? roundCurrency(validSnapshotAllowance)
+      : derivedAllowances;
+  const { snackAllowance, nightAllowance } = splitAllowanceBreakdown({
+    totalAllowance: rowAllowances,
+    snackBill: hasSnackBill,
+    nightBill: hasNightBill,
+    derivedSnack,
+    derivedNight,
+  });
 
   const expectedPureOt = roundCurrency(safeHours * safeRate);
-  const expectedRecordedPureOt = roundCurrency(safeRecordedHours * safeRate);
   const storedAmount = sanitizeNonNegativeNumber(params.storedCalculatedAmount, 0);
 
-  let pureOtPay = expectedPureOt;
+  let pureOtPay = roundCurrency(safeHours * (validSnapshotRate ?? safeRate));
   if (safeHours <= 0) {
     pureOtPay = 0;
   } else if (storedAmount > 0) {
-    let historicalPureOt = roundCurrency(storedAmount);
-    if (rowAllowances > 0) {
-      const matchesCombinedCurrent =
-        Math.abs(storedAmount - (expectedRecordedPureOt + rowAllowances)) < 1.5;
-      const matchesPureCurrent =
-        Math.abs(storedAmount - expectedRecordedPureOt) < 1.5;
-
-      if (matchesCombinedCurrent) {
-        historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
-      } else if (matchesPureCurrent) {
-        historicalPureOt = roundCurrency(storedAmount);
-      } else {
-        // P4-12: When historical OT rate differs from current rate, default to the
-        // canonical combined storage contract so allowances are never double-counted.
-        historicalPureOt = Math.max(0, roundCurrency(storedAmount - rowAllowances));
-      }
-    }
+    const historicalPureOt = isExplicitPureOtOnly
+      ? roundCurrency(storedAmount)
+      : Math.max(0, roundCurrency(storedAmount - rowAllowances));
 
     if (safeHours < safeRecordedHours) {
       pureOtPay =
@@ -178,8 +244,8 @@ export function resolveOvertimeEntryPurePay(params: {
     hours: safeHours,
     expectedPureOt,
     pureOtPay,
-    snackAllowance: roundCurrency(snackAllowance),
-    nightAllowance: roundCurrency(nightAllowance),
+    snackAllowance,
+    nightAllowance,
     rowAllowances,
     combinedPay: roundCurrency(pureOtPay + rowAllowances),
   };
@@ -683,6 +749,9 @@ export function computeMonthlyPayrollCore(
   let otPayOnly = 0;
   let snackBillCount = 0;
   let nightBillCount = 0;
+  let snackAllowance = 0;
+  let nightAllowance = 0;
+  let otBillsPay = 0;
   let fridayOvertimeDutyDays = 0;
   let fridayOvertimeHours = 0;
   let generalDutyOtHours = 0;
@@ -726,10 +795,16 @@ export function computeMonthlyPayrollCore(
       snackBill: entry.snack_bill,
       nightBill: entry.night_bill,
       storedCalculatedAmount: entry.calculated_amount,
+      snapshotHourlyOtRate: entry.hourly_ot_rate,
+      snapshotAllowancePay: entry.allowance_pay,
+      calculatedAmountIncludesAllowances: entry.calculated_amount_includes_allowances,
       snackRate,
       nightRate,
     });
     otPayOnly += resolved.pureOtPay;
+    snackAllowance += resolved.snackAllowance;
+    nightAllowance += resolved.nightAllowance;
+    otBillsPay += resolved.rowAllowances;
   }
 
   recordedOtHours = roundCurrency(recordedOtHours);
@@ -738,9 +813,9 @@ export function computeMonthlyPayrollCore(
   generalDutyOtHours = roundCurrency(generalDutyOtHours);
   otPayOnly = roundCurrency(otPayOnly);
 
-  const snackAllowance = roundCurrency(snackBillCount * snackRate);
-  const nightAllowance = roundCurrency(nightBillCount * nightRate);
-  const otBillsPay = roundCurrency(snackAllowance + nightAllowance);
+  snackAllowance = roundCurrency(snackAllowance);
+  nightAllowance = roundCurrency(nightAllowance);
+  otBillsPay = roundCurrency(otBillsPay);
 
   const attendanceBonusEligible =
     attendanceBonusMode === 'zero_absence_and_min_present'

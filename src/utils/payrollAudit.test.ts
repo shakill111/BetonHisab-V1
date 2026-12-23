@@ -1226,6 +1226,9 @@ test('Phase 3: calculateMonthlyPayroll preserves historical stored OT rate and s
       snack_bill: true,
       night_bill: false,
       calculated_amount: 200,
+      hourly_ot_rate: 100,
+      allowance_pay: 0,
+      calculated_amount_includes_allowances: false,
     },
   ];
 

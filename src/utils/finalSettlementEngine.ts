@@ -808,6 +808,9 @@ export function reconcileAppDataForSettlement(params: {
       snackBill: o.snack_bill,
       nightBill: o.night_bill,
       storedCalculatedAmount: o.calculated_amount,
+      snapshotHourlyOtRate: o.hourly_ot_rate,
+      snapshotAllowancePay: o.allowance_pay,
+      calculatedAmountIncludesAllowances: o.calculated_amount_includes_allowances,
       snackRate,
       nightRate,
     });
@@ -1004,6 +1007,9 @@ export function reconcileAppDataForSettlement(params: {
           snackBill: o.snack_bill,
           nightBill: o.night_bill,
           storedCalculatedAmount: o.calculated_amount,
+          snapshotHourlyOtRate: o.hourly_ot_rate,
+          snapshotAllowancePay: o.allowance_pay,
+          calculatedAmountIncludesAllowances: o.calculated_amount_includes_allowances,
           snackRate,
           nightRate,
         });
