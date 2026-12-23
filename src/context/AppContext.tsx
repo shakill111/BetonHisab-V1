@@ -3817,9 +3817,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         {
           user_id: userId,
           establishment_type: nextPolicy.establishment_type,
+          worker_age_category: nextPolicy.worker_age_category ?? 'adult',
           weekly_off_day: nextPolicy.weekly_off_day,
           earned_leave_divisor: nextPolicy.earned_leave_divisor,
           earned_leave_max_cap: nextPolicy.earned_leave_max_cap,
+          earned_leave_divisor_is_custom: nextPolicy.earned_leave_divisor_is_custom ?? null,
+          earned_leave_max_cap_is_custom: nextPolicy.earned_leave_max_cap_is_custom ?? null,
           maternity_entitlement_days: nextPolicy.maternity_entitlement_days,
           festival_holiday_entitlement_days: nextPolicy.festival_holiday_entitlement_days,
           reserve_pending_balance: nextPolicy.reserve_pending_balance,
